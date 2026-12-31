@@ -1,0 +1,118 @@
+export type Entry = {
+  path: string
+  folder: boolean
+  size: number | null
+  packed: number | null
+  modified: string | null
+  created: string | null
+  attributes: string | null
+  encrypted: boolean
+  crc: string | null
+  method: string | null
+  comment: string | null
+}
+
+export type Archive = {
+  path: string
+  type: string
+  physicalSize: number | null
+  method: string | null
+  solid: boolean
+  comment: string | null
+  writable: boolean
+  encrypted: boolean
+  entries: Entry[]
+}
+
+export type DiskItem = { path: string; name: string; folder: boolean; size: number | null; modified: string | null; created: string | null }
+export type Engine = {
+  name: string
+  version: string
+  formats: { name: string; create: boolean; single: boolean }[]
+  hashers: string[]
+  sfx: boolean
+}
+export type HashRow = { name: string; size: number; values: Record<string, string> }
+export type Overwrite = "rename" | "overwrite" | "skip"
+
+type Calls = {
+  initial: [void, { path: string | null; home: string; engine: Engine | null; mica: boolean }]
+  listDir: [{ dir: string }, DiskItem[]]
+  resolve: [{ target: string }, "folder" | "file" | null]
+  openArchive: [{ file: string; password?: string }, Archive]
+  openFile: [{ file: string }, void]
+  showFolder: [{ dir: string }, void]
+  reveal: [{ file: string }, void]
+  pickFolder: [{ dir: string }, string | null]
+  pickFiles: [{ folders: boolean }, string[]]
+  trash: [{ files: string[] }, void]
+  rename: [{ archive?: string; item: string; name: string; password?: string }, void]
+  makeFolder: [{ dir: string; name: string }, void]
+  setTheme: [{ theme: string }, void]
+  setMica: [{ on: boolean }, void]
+  extract: [
+    { archive: string; items?: string[]; base?: string; dest: string; overwrite: Overwrite; smart?: boolean; keepOrigin: boolean; password?: string },
+    string,
+  ]
+  add: [
+    {
+      archive: string
+      files: string[]
+      format: string
+      level?: number
+      password?: string
+      encryptNames?: boolean
+      volume?: string
+      sfx?: boolean
+      create?: boolean
+    },
+    void,
+  ]
+  remove: [{ archive: string; items: string[]; password?: string }, void]
+  test: [{ archive: string; password?: string }, void]
+  hash: [{ files: string[] }, HashRow[]]
+  transfer: [
+    {
+      archive?: string
+      items?: string[]
+      base?: string
+      files?: string[]
+      dest: string
+      overwrite: Overwrite
+      move: boolean
+      keepOrigin?: boolean
+      password?: string
+    },
+    void,
+  ]
+  openItem: [{ archive: string; item: string; password?: string }, { archive?: string }]
+}
+
+type Bridge = {
+  call: (name: string, payload: unknown, jobId?: string) => Promise<{ ok: true; json?: string } | { ok: false; code: string; message: string }>
+  cancel: (jobId: string) => void
+  pathForFile: (file: File) => string
+  on: (event: "progress" | "open-path", listener: (data: never) => void) => () => void
+}
+
+declare global {
+  interface Window {
+    sevenZip: Bridge
+  }
+}
+
+export class ApiError extends Error {
+  code: string
+  constructor(code: string, message: string) {
+    super(message)
+    this.code = code
+  }
+}
+
+export async function call<K extends keyof Calls>(name: K, payload: Calls[K][0], jobId?: string): Promise<Calls[K][1]> {
+  const result = await window.sevenZip.call(name, payload, jobId)
+  if (!result.ok) throw new ApiError(result.code, result.message)
+  return (result.json === undefined ? undefined : JSON.parse(result.json)) as Calls[K][1]
+}
+
+export const messageOf = (e: unknown) => (e instanceof Error ? e.message : "알 수 없는 오류가 났습니다.")

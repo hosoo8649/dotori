@@ -1,0 +1,569 @@
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
+import { CheckIcon, CopyIcon, EyeIcon, EyeOffIcon, FolderOpenIcon, MonitorIcon, MoonIcon, SunIcon } from "lucide-react"
+import { toast } from "sonner"
+import { RowIcon } from "@/components/file-table"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Progress } from "@/components/ui/progress"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Skeleton } from "@/components/ui/skeleton"
+import { Switch } from "@/components/ui/switch"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { call, messageOf, type Archive, type Engine, type HashRow, type Overwrite } from "@/lib/api"
+import { baseName, formatDate, formatSize, joinPath, savedPercent, type Row } from "@/lib/files"
+import type { Settings } from "@/lib/settings"
+
+type Base = { onClose: () => void }
+
+function Field({ label, htmlFor, hint, children }: { label: string; htmlFor?: string; hint?: string; children: ReactNode }) {
+  return (
+    <div className="grid gap-2">
+      <Label htmlFor={htmlFor}>{label}</Label>
+      {children}
+      {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
+    </div>
+  )
+}
+
+function Toggle({ label, hint, checked, onChange }: { label: string; hint?: string; checked: boolean; onChange: (on: boolean) => void }) {
+  const id = useId()
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div className="grid gap-0.5">
+        <Label htmlFor={id}>{label}</Label>
+        {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
+      </div>
+      <Switch id={id} checked={checked} onCheckedChange={onChange} />
+    </div>
+  )
+}
+
+function Choice<T extends string>({ id, value, options, onChange }: { id: string; value: T; options: [T, string][]; onChange: (v: T) => void }) {
+  return (
+    <Select value={value} onValueChange={(v) => onChange(v as T)}>
+      <SelectTrigger id={id} className="w-full">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map(([v, label]) => (
+          <SelectItem key={v} value={v}>
+            {label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
+
+function FolderField({ value, onChange }: { value: string; onChange: (dir: string) => void }) {
+  return (
+    <Field label="저장할 위치" htmlFor="dest">
+      <div className="flex gap-2">
+        <Input id="dest" value={value} onChange={(e) => onChange(e.target.value)} onFocus={(e) => e.target.select()} spellCheck={false} />
+        <Button type="button" variant="outline" onClick={async () => onChange((await call("pickFolder", { dir: value })) ?? value)}>
+          <FolderOpenIcon data-icon="inline-start" />
+          찾아보기
+        </Button>
+      </div>
+    </Field>
+  )
+}
+
+function PasswordInput({ id, value, onChange, autoFocus }: { id: string; value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
+  const [visible, setVisible] = useState(false)
+  return (
+    <div className="flex gap-2">
+      <Input id={id} type={visible ? "text" : "password"} autoComplete="off" autoFocus={autoFocus} value={value} onChange={(e) => onChange(e.target.value)} />
+      <Button type="button" variant="outline" size="icon" aria-label={visible ? "암호 숨기기" : "암호 보기"} onClick={() => setVisible(!visible)}>
+        {visible ? <EyeOffIcon /> : <EyeIcon />}
+      </Button>
+    </div>
+  )
+}
+
+function FormDialog({
+  title,
+  description,
+  submit,
+  disabled,
+  onSubmit,
+  onClose,
+  children,
+}: Base & { title: string; description?: ReactNode; submit: string; disabled?: boolean; onSubmit: () => void; children: ReactNode }) {
+  const send = (e: FormEvent) => {
+    e.preventDefault()
+    if (!disabled) onSubmit()
+  }
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="sm:max-w-md" {...(!description && { "aria-describedby": undefined })}>
+        <form onSubmit={send} className="grid min-w-0 gap-5">
+          <DialogHeader>
+            <DialogTitle>{title}</DialogTitle>
+            {description && <DialogDescription className="break-all">{description}</DialogDescription>}
+          </DialogHeader>
+          {children}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>
+              취소
+            </Button>
+            <Button type="submit" disabled={disabled}>
+              {submit}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+const OVERWRITE: [Overwrite, string][] = [
+  ["rename", "둘 다 두기 (새 파일 이름 바꾸기)"],
+  ["overwrite", "새 파일로 바꾸기"],
+  ["skip", "건너뛰기"],
+]
+
+export type ExtractChoice = { dest: string; overwrite: Overwrite; smart: boolean; openAfter: boolean }
+
+export function ExtractDialog({
+  mode,
+  what,
+  dest: initial,
+  whole,
+  settings,
+  onSubmit,
+  onClose,
+}: Base & { mode: "extract" | "copy" | "move"; what: string; dest: string; whole: boolean; settings: Settings; onSubmit: (c: ExtractChoice) => void }) {
+  const [dest, setDest] = useState(initial)
+  const [overwrite, setOverwrite] = useState<Overwrite>("rename")
+  const [smart, setSmart] = useState(settings.smart)
+  const [openAfter, setOpenAfter] = useState(settings.openAfter)
+  const title = { extract: "압축 풀기", copy: "복사", move: "이동" }[mode]
+  return (
+    <FormDialog
+      title={title}
+      description={what}
+      submit={title}
+      disabled={!/^([A-Za-z]:\\|\\\\)/.test(dest.trim())}
+      onSubmit={() => onSubmit({ dest: dest.trim(), overwrite, smart: whole && smart, openAfter })}
+      onClose={onClose}
+    >
+      <FolderField value={dest} onChange={setDest} />
+      <Field label="같은 이름의 파일이 있으면" htmlFor="overwrite">
+        <Choice id="overwrite" value={overwrite} options={mode === "move" ? OVERWRITE.slice(0, 2) : OVERWRITE} onChange={setOverwrite} />
+      </Field>
+      {mode === "extract" && (
+        <div className="grid gap-4 rounded-lg border p-3.5">
+          {whole && <Toggle label="스마트 압축 풀기" hint="파일이 여러 개면 새 폴더에 모아서 풉니다." checked={smart} onChange={setSmart} />}
+          <Toggle label="다 풀면 폴더 열기" checked={openAfter} onChange={setOpenAfter} />
+        </div>
+      )}
+    </FormDialog>
+  )
+}
+
+const FORMATS: Record<string, { label: string; ext: string }> = {
+  zip: { label: "ZIP · 어디서나 열림", ext: "zip" },
+  "7z": { label: "7Z · 더 작게 압축", ext: "7z" },
+  tar: { label: "TAR · 묶기만 함", ext: "tar" },
+  zstd: { label: "Zstandard · 아주 빠름", ext: "zst" },
+  xz: { label: "XZ", ext: "xz" },
+  gzip: { label: "GZIP", ext: "gz" },
+  bzip2: { label: "BZIP2", ext: "bz2" },
+  brotli: { label: "Brotli", ext: "br" },
+  lz4: { label: "LZ4", ext: "lz4" },
+  lz5: { label: "LZ5", ext: "lz5" },
+  lizard: { label: "Lizard", ext: "liz" },
+  wim: { label: "WIM · Windows 이미지", ext: "wim" },
+}
+const LEVELS: [string, string][] = [
+  ["0", "압축 안 함"],
+  ["1", "가장 빠르게"],
+  ["5", "보통"],
+  ["7", "더 작게"],
+  ["9", "가장 작게 (느림)"],
+]
+const VOLUMES: [string, string][] = [
+  ["none", "나누지 않음"],
+  ["10m", "10 MB씩"],
+  ["25m", "25 MB씩 (메일 첨부)"],
+  ["100m", "100 MB씩"],
+  ["1g", "1 GB씩"],
+  ["4092m", "4 GB씩 (FAT32 USB)"],
+]
+
+export type CompressChoice = {
+  archive: string
+  format: string
+  level: number
+  password?: string
+  encryptNames: boolean
+  volume?: string
+  sfx: boolean
+}
+
+export function CompressDialog({
+  files,
+  needsTar,
+  dir,
+  name: initial,
+  engine,
+  error,
+  onSubmit,
+  onClose,
+}: Base & {
+  files: string[]
+  needsTar: boolean
+  dir: string
+  name: string
+  engine: Engine | null
+  error?: string
+  onSubmit: (c: CompressChoice) => void
+}) {
+  const [name, setName] = useState(initial)
+  const [dest, setDest] = useState(dir)
+  const [format, setFormat] = useState("zip")
+  const [level, setLevel] = useState("5")
+  const [password, setPassword] = useState("")
+  const [encryptNames, setEncryptNames] = useState(true)
+  const [volume, setVolume] = useState("none")
+  const [sfx, setSfx] = useState(false)
+
+  const formats = Object.entries(FORMATS).filter(([key]) => engine?.formats.some((f) => f.name === key && f.create))
+  const single = engine?.formats.find((f) => f.name === format)?.single
+  const lockable = format === "zip" || format === "7z"
+  const asExe = sfx && format === "7z"
+  const ext = asExe ? "exe" : `${single && needsTar ? "tar." : ""}${FORMATS[format].ext}`
+  const valid = name.trim() !== "" && !/[\\/:*?"<>|]/.test(name) && dest.trim() !== ""
+
+  return (
+    <FormDialog
+      title="압축하기"
+      description={files.length === 1 ? baseName(files[0]) : `${baseName(files[0])} 외 ${files.length - 1}개`}
+      submit="압축하기"
+      disabled={!valid}
+      onSubmit={() =>
+        onSubmit({
+          archive: joinPath(dest.trim(), `${name.trim()}.${ext}`),
+          format,
+          level: Number(level),
+          password: (lockable && password) || undefined,
+          encryptNames: format === "7z" && encryptNames,
+          volume: volume === "none" ? undefined : volume,
+          sfx: asExe,
+        })
+      }
+      onClose={onClose}
+    >
+      <Field label="파일 이름" htmlFor="name">
+        <div className="flex items-center gap-2">
+          <Input id="name" value={name} autoFocus aria-invalid={Boolean(error)} onChange={(e) => setName(e.target.value)} onFocus={(e) => e.target.select()} />
+          <span className="text-sm text-muted-foreground">.{ext}</span>
+        </div>
+        {error && (
+          <p role="alert" className="text-xs text-destructive">
+            {error}
+          </p>
+        )}
+      </Field>
+      <FolderField value={dest} onChange={setDest} />
+      <div className="grid grid-cols-2 gap-4">
+        <Field label="형식" htmlFor="format">
+          <Choice id="format" value={format} options={formats.map(([key, f]) => [key, f.label])} onChange={setFormat} />
+        </Field>
+        <Field label="압축률" htmlFor="level">
+          <Choice id="level" value={level} options={LEVELS} onChange={setLevel} />
+        </Field>
+      </div>
+      <Field label="나누어 저장" htmlFor="volume">
+        <Choice id="volume" value={volume} options={VOLUMES} onChange={setVolume} />
+      </Field>
+      {lockable && (
+        <Field label="암호 (선택)" htmlFor="password" hint={password ? "AES-256으로 암호화합니다. 암호를 잊으면 열 수 없습니다." : undefined}>
+          <PasswordInput id="password" value={password} onChange={setPassword} />
+        </Field>
+      )}
+      {format === "7z" && (password || engine?.sfx) && (
+        <div className="grid gap-4 rounded-lg border p-3.5">
+          {password && <Toggle label="파일 이름도 숨기기" checked={encryptNames} onChange={setEncryptNames} />}
+          {engine?.sfx && <Toggle label="자동으로 풀리는 실행 파일(.exe)" hint="받는 사람에게 압축 프로그램이 없어도 됩니다." checked={sfx} onChange={setSfx} />}
+        </div>
+      )}
+    </FormDialog>
+  )
+}
+
+export function PasswordDialog({ file, wrong, onAnswer }: { file: string; wrong: boolean; onAnswer: (password: string | null) => void }) {
+  const [password, setPassword] = useState("")
+  return (
+    <FormDialog title="암호 입력" description={baseName(file)} submit="확인" disabled={!password} onSubmit={() => onAnswer(password)} onClose={() => onAnswer(null)}>
+      <Field label="암호" htmlFor="unlock">
+        <PasswordInput id="unlock" value={password} onChange={setPassword} autoFocus />
+        {wrong && (
+          <p role="alert" className="text-xs text-destructive">
+            암호가 맞지 않습니다. 다시 입력해 주세요.
+          </p>
+        )}
+      </Field>
+    </FormDialog>
+  )
+}
+
+export function NameDialog({ title, submit, initial, onSubmit, onClose }: Base & { title: string; submit: string; initial: string; onSubmit: (name: string) => void }) {
+  const [name, setName] = useState(initial)
+  const bad = /[\\/:*?"<>|]/.test(name)
+  return (
+    <FormDialog title={title} submit={submit} disabled={!name.trim() || bad || name === initial} onSubmit={() => onSubmit(name.trim())} onClose={onClose}>
+      <Field label="이름" htmlFor="new-name" hint={bad ? '이름에 \\ / : * ? " < > | 는 쓸 수 없습니다.' : undefined}>
+        <Input
+          id="new-name"
+          autoFocus
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          onFocus={(e) => {
+            const dot = e.target.value.lastIndexOf(".")
+            e.target.setSelectionRange(0, dot > 0 ? dot : e.target.value.length)
+          }}
+        />
+      </Field>
+    </FormDialog>
+  )
+}
+
+export function DeleteDialog({ rows, permanent, onConfirm, onClose }: Base & { rows: Row[]; permanent: boolean; onConfirm: () => void }) {
+  const what = rows.length === 1 ? `"${rows[0].name}"` : `선택한 ${rows.length}개 항목`
+  return (
+    <AlertDialog open onOpenChange={(open) => !open && onClose()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{permanent ? "압축 파일에서 삭제할까요?" : "휴지통으로 옮길까요?"}</AlertDialogTitle>
+          <AlertDialogDescription className="break-all">
+            {permanent ? `${what}을(를) 압축 파일에서 지웁니다. 되돌릴 수 없습니다.` : `${what}을(를) 휴지통으로 옮깁니다.`}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>취소</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={onConfirm}>
+            {permanent ? "삭제" : "휴지통으로 이동"}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
+
+function Details({ items }: { items: [string, ReactNode][] }) {
+  return (
+    <dl className="grid grid-cols-[7rem_1fr] gap-x-4 gap-y-2.5 text-sm select-text">
+      {items
+        .filter(([, value]) => value !== null && value !== "" && value !== undefined)
+        .map(([label, value]) => (
+          <div key={label} className="contents">
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="min-w-0 break-all">{value}</dd>
+          </div>
+        ))}
+    </dl>
+  )
+}
+
+export function PropertiesDialog({ row, archive, onClose }: Base & { row: Row | null; archive: Archive | null }) {
+  const files = archive?.entries.filter((e) => !e.folder) ?? []
+  const total = files.reduce((sum, e) => sum + (e.size ?? 0), 0)
+  const bytes = (n: number | null) => (n === null ? null : `${formatSize(n)}${n >= 1024 ? ` (${n.toLocaleString("ko")} 바이트)` : ""}`)
+  const saved = row ? savedPercent(row.size, row.packed) : savedPercent(total, archive?.physicalSize ?? null)
+  const items: [string, ReactNode][] = row
+    ? [
+        ["경로", row.path],
+        ["크기", bytes(row.size)],
+        ["압축된 크기", bytes(row.packed)],
+        ["절약", saved > 0 ? `${saved}%` : null],
+        ["파일 수", row.files === null ? null : `${row.files.toLocaleString("ko")}개`],
+        ["수정한 날짜", formatDate(row.modified)],
+        ["만든 날짜", formatDate(row.created)],
+        ["압축 방식", row.method],
+        ["CRC32", row.crc && <span className="font-mono text-xs">{row.crc}</span>],
+        ["암호화", row.encrypted ? "예" : null],
+        ["속성", row.attributes],
+        ["설명", row.comment],
+      ]
+    : archive
+      ? [
+          ["경로", archive.path],
+          ["형식", archive.type.toUpperCase()],
+          ["파일 수", `${files.length.toLocaleString("ko")}개`],
+          ["원래 크기", bytes(total)],
+          ["압축 파일 크기", bytes(archive.physicalSize)],
+          ["절약", saved > 0 ? `${saved}%` : null],
+          ["압축 방식", archive.method],
+          ["솔리드 압축", archive.solid ? "예" : null],
+          ["암호화", files.some((e) => e.encrypted) ? "예" : null],
+          ["설명", archive.comment],
+        ]
+      : []
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2.5 pr-6 break-all">
+            <RowIcon row={row ?? { name: baseName(archive?.path ?? ""), folder: false }} className="size-5" />
+            {row?.name ?? baseName(archive?.path ?? "")}
+          </DialogTitle>
+        </DialogHeader>
+        <Details items={items} />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function HashDialog({ files, onClose }: Base & { files: string[] }) {
+  const [rows, setRows] = useState<HashRow[] | null>(null)
+  const [index, setIndex] = useState("0")
+  const [expected, setExpected] = useState("")
+  const [copied, setCopied] = useState("")
+
+  useEffect(() => {
+    const id = crypto.randomUUID()
+    call("hash", { files }, id).then(setRows, (e) => {
+      if (e.code !== "CANCELLED") toast.error(messageOf(e))
+      onClose()
+    })
+    return () => window.sevenZip.cancel(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const wanted = expected.replace(/[\s:-]/g, "").toLowerCase()
+  const values = Object.entries(rows?.[Number(index)]?.values ?? {})
+  const match = wanted && values.find(([, v]) => v === wanted)?.[0]
+  const copy = async (name: string, value: string) => {
+    await navigator.clipboard.writeText(value).then(() => setCopied(name), () => toast.error("복사하지 못했습니다."))
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-xl">
+        <DialogHeader>
+          <DialogTitle>해시 계산</DialogTitle>
+          <DialogDescription>{files.length === 1 ? baseName(files[0]) : `파일 ${files.length}개`}</DialogDescription>
+        </DialogHeader>
+        {rows && rows.length > 1 && <Choice id="hash-file" value={index} options={rows.map((r, i) => [String(i), baseName(r.name)])} onChange={setIndex} />}
+        <Field label="비교할 해시" htmlFor="expected">
+          <Input id="expected" spellCheck={false} placeholder="다운로드 페이지의 해시를 붙여넣으세요" value={expected} onChange={(e) => setExpected(e.target.value)} />
+          {wanted && rows && (
+            <p role="status" className={match ? "text-xs text-emerald-700 dark:text-emerald-400" : "text-xs text-destructive"}>
+              {match ? `${match}와 일치합니다.` : "일치하는 해시가 없습니다."}
+            </p>
+          )}
+        </Field>
+        <div className="grid max-h-72 grid-cols-[minmax(0,1fr)] overflow-y-auto rounded-lg border">
+          {rows
+            ? values.map(([name, value]) => (
+                <div key={name} className="flex items-center gap-3 border-b px-3 py-1.5 last:border-b-0">
+                  <span className="w-20 shrink-0 text-xs font-medium">{name}</span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground select-text" title={value}>
+                    {value}
+                  </span>
+                  <Button variant="ghost" size="icon-sm" aria-label={`${name} 복사`} onClick={() => copy(name, value)}>
+                    {copied === name ? <CheckIcon /> : <CopyIcon />}
+                  </Button>
+                </div>
+              ))
+            : Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="m-3 h-4" />)}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function SettingsDialog({
+  settings,
+  micaAvailable,
+  engine,
+  onChange,
+  onClose,
+}: Base & { settings: Settings; micaAvailable: boolean; engine: Engine | null; onChange: (patch: Partial<Settings>) => void }) {
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle>설정</DialogTitle>
+        </DialogHeader>
+        <div className="grid gap-5">
+          <div className="flex items-center justify-between gap-4">
+            <Label id="theme-label">화면 모드</Label>
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              aria-labelledby="theme-label"
+              value={settings.theme}
+              onValueChange={(v) => v && onChange({ theme: v as Settings["theme"] })}
+            >
+              <ToggleGroupItem value="system">
+                <MonitorIcon /> 시스템
+              </ToggleGroupItem>
+              <ToggleGroupItem value="light">
+                <SunIcon /> 밝게
+              </ToggleGroupItem>
+              <ToggleGroupItem value="dark">
+                <MoonIcon /> 어둡게
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </div>
+          {micaAvailable && <Toggle label="Mica 배경" hint="창 배경에 바탕화면 색이 은은하게 비칩니다." checked={settings.mica} onChange={(mica) => onChange({ mica })} />}
+          <Toggle label="스마트 압축 풀기" hint="파일이 여러 개면 새 폴더에 모아서 풉니다." checked={settings.smart} onChange={(smart) => onChange({ smart })} />
+          <Toggle label="다 풀면 폴더 열기" checked={settings.openAfter} onChange={(openAfter) => onChange({ openAfter })} />
+          <Toggle
+            label="인터넷 출처 표시 유지"
+            hint="내려받은 압축 파일에서 나온 파일도 Windows가 주의해서 다룹니다."
+            checked={settings.keepOrigin}
+            onChange={(keepOrigin) => onChange({ keepOrigin })}
+          />
+        </div>
+        <p className="border-t pt-4 text-xs text-muted-foreground">
+          {engine
+            ? `압축 엔진: ${engine.name} ${engine.version} · 형식 ${engine.formats.length}개 · 해시 ${engine.hashers.length}개`
+            : "압축 엔진을 찾지 못했습니다. 7-Zip을 설치해 주세요."}
+        </p>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function JobDialog({ title, percent, onCancel }: { title: string; percent: number | null; onCancel: () => void }) {
+  const [shown, setShown] = useState(false)
+  // Short jobs finish before this appears, so the window does not flicker.
+  useEffect(() => {
+    const timer = setTimeout(() => setShown(true), 350)
+    return () => clearTimeout(timer)
+  }, [])
+  return (
+    <Dialog open={shown}>
+      <DialogContent className="sm:max-w-sm" showCloseButton={false} aria-describedby={undefined} onEscapeKeyDown={(e) => e.preventDefault()}>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+        </DialogHeader>
+        <div className="flex items-center gap-3">
+          <Progress value={percent ?? 0} className="flex-1" />
+          <span className="w-10 text-right text-sm text-muted-foreground">{percent ?? 0}%</span>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onCancel}>
+            취소
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
