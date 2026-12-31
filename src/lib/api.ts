@@ -1,3 +1,5 @@
+import type { Settings } from "./settings"
+
 export type Entry = {
   path: string
   folder: boolean
@@ -37,6 +39,8 @@ export type Engine = {
   sfx: boolean
 }
 export type HashRow = { name: string; size: number; values: Record<string, string> }
+export type SavedPassword = { id: string; name: string }
+export type Repaired = { archive: string; saved: number; lost: string[]; locked: number }
 export type Overwrite = "rename" | "overwrite" | "skip"
 
 type Calls = {
@@ -77,11 +81,20 @@ type Calls = {
       volume?: string
       sfx?: boolean
       create?: boolean
+      unique?: boolean
     },
-    void,
+    string,
   ]
   remove: [{ archive: string; items: string[]; password?: string }, void]
   test: [{ archive: string; password?: string }, void]
+  repair: [{ archive: string }, Repaired]
+  saveSettings: [Settings, void]
+  trashArchive: [{ file: string }, void]
+  passwords: [void, SavedPassword[]]
+  revealPassword: [{ id: string }, string | null]
+  addPassword: [{ name: string; password: string }, void]
+  removePassword: [{ id: string }, void]
+  tryPasswords: [{ file: string }, string | null]
   hash: [{ files: string[] }, HashRow[]]
   transfer: [
     {

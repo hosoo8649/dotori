@@ -8,6 +8,7 @@ import {
   FolderPlusIcon,
   HashIcon,
   InfoIcon,
+  KeyRoundIcon,
   LanguagesIcon,
   PackageOpenIcon,
   PencilIcon,
@@ -17,6 +18,7 @@ import {
   SettingsIcon,
   ShieldCheckIcon,
   Trash2Icon,
+  WrenchIcon,
 } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -27,11 +29,14 @@ import {
   JobDialog,
   NameDialog,
   PasswordDialog,
+  PasswordsDialog,
   PreviewDialog,
   PropertiesDialog,
+  RepairedDialog,
   SaveBackDialog,
   SettingsDialog,
   type CompressChoice,
+  type CompressExtra,
   type ExtractChoice,
 } from "@/components/dialogs"
 import { FileTable } from "@/components/file-table"
@@ -43,8 +48,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioG
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Separator } from "@/components/ui/separator"
 import { Toaster } from "@/components/ui/sonner"
-import { ApiError, call, messageOf, type Archive, type Edited, type Engine, type ShellTask } from "@/lib/api"
-import { archiveRows, baseName, canPreview, diskRows, formatSize, isArchive, parentDir, searchBelow, sortRows, stem, type Place, type Row, type Sort, type SortKey } from "@/lib/files"
+import { ApiError, call, messageOf, type Archive, type Edited, type Engine, type Repaired, type ShellTask } from "@/lib/api"
+import { archiveRows, baseName, canPreview, diskRows, formatSize, isArchive, isZip, joinPath, parentDir, searchBelow, sortRows, stem, type Place, type Row, type Sort, type SortKey } from "@/lib/files"
 import { useSettings } from "@/lib/settings"
 
 type Modal =
@@ -57,6 +62,8 @@ type Modal =
   | { type: "properties"; row: Row | null }
   | { type: "hash"; files: string[] }
   | { type: "preview"; rows: Row[]; start: number }
+  | { type: "passwords" }
+  | { type: "repaired"; result: Repaired }
   | { type: "settings" }
 
 type View = { place: Place; rows: Row[]; archive: Archive | null }
@@ -89,7 +96,7 @@ export default function App() {
   const [filter, setFilter] = useState("")
   const [modal, setModal] = useState<Modal | null>(null)
   const [job, setJob] = useState<{ id: string; title: string; percent: number | null } | null>(null)
-  const [ask, setAsk] = useState<{ file: string; wrong: boolean; answer: (p: string | null) => void } | null>(null)
+  const [ask, setAsk] = useState<{ file: string; wrong: boolean; answer: (p: string | null, remember?: boolean) => void } | null>(null)
   const [dropping, setDropping] = useState(false)
   const [edited, setEdited] = useState<Edited[]>([])
 
@@ -102,6 +109,8 @@ export default function App() {
   const dragged = useRef(new Set<string>())
   // The open archive has to be read again although the file is the same.
   const stale = useRef(false)
+  // What event listeners call, so that they never use the state of an earlier moment.
+  const latest = useRef({} as { show: typeof show; goPath: typeof goPath; runTask: typeof runTask; repair: typeof repair })
   const { place, archive } = view
   const inArchive = place.kind === "archive"
 
@@ -115,30 +124,6 @@ export default function App() {
   }, [sorted, filter, sort, place, archive])
   const picked = useMemo(() => rows.filter((r) => selected.has(r.path)), [rows, selected])
 
-  // Runs fn, asking for a password when the archive needs one. Passwords stay in memory only.
-  const unlock = useCallback(async <T,>(file: string, fn: (password?: string) => Promise<T>): Promise<T> => {
-    let password = passwords.current.get(file)
-    for (;;) {
-      try {
-        const result = await fn(password)
-        if (password) passwords.current.set(file, password)
-        return result
-      } catch (e) {
-        if (!(e instanceof ApiError) || !["PASSWORD_REQUIRED", "WRONG_PASSWORD"].includes(e.code)) throw e
-        await call("showWindow", undefined)
-        const answer = await new Promise<string | null>((resolve) => setAsk({ file, wrong: e.code === "WRONG_PASSWORD", answer: resolve }))
-        setAsk(null)
-        if (answer === null) throw new ApiError("CANCELLED", "작업을 취소했습니다.")
-        password = answer
-      }
-    }
-  }, [])
-
-  const report = useCallback((e: unknown) => {
-    if (e instanceof ApiError && e.code === "CANCELLED") toast("작업을 취소했습니다.")
-    else toast.error(messageOf(e))
-  }, [])
-
   const work = useCallback(async <T,>(title: string, fn: (id: string) => Promise<T>): Promise<T> => {
     const id = crypto.randomUUID()
     setJob({ id, title, percent: null })
@@ -147,6 +132,48 @@ export default function App() {
     } finally {
       setJob((j) => (j?.id === id ? null : j))
     }
+  }, [])
+
+  // Runs fn, asking for a password when the archive needs one. Passwords stay in memory unless the user saves them.
+  const unlock = useCallback(async <T,>(file: string, fn: (password?: string) => Promise<T>): Promise<T> => {
+    let password = passwords.current.get(file)
+    let remember = false
+    for (;;) {
+      try {
+        const result = await fn(password)
+        if (password) passwords.current.set(file, password)
+        if (password && remember) await call("addPassword", { name: baseName(file), password }).catch(() => toast.error("암호를 저장하지 못했습니다."))
+        return result
+      } catch (e) {
+        if (!(e instanceof ApiError) || !["PASSWORD_REQUIRED", "WRONG_PASSWORD"].includes(e.code)) throw e
+        const saved = password ? null : await work("저장된 암호 확인 중", (id) => call("tryPasswords", { file }, id))
+        if (saved) {
+          password = saved
+          continue
+        }
+        await call("showWindow", undefined)
+        const answer = await new Promise<string | null>((resolve) =>
+          setAsk({
+            file,
+            wrong: e.code === "WRONG_PASSWORD",
+            answer: (p, keep = false) => {
+              remember = keep
+              resolve(p)
+            },
+          })
+        )
+        setAsk(null)
+        if (answer === null) throw new ApiError("CANCELLED", "작업을 취소했습니다.")
+        password = answer
+      }
+    }
+  }, [work])
+
+  // With the archive's name, a damaged ZIP is offered to be repaired.
+  const report = useCallback((e: unknown, file?: string) => {
+    if (e instanceof ApiError && e.code === "CANCELLED") return void toast("작업을 취소했습니다.")
+    const fixable = file && isZip(file) && e instanceof ApiError && ["DAMAGED", "NOT_ARCHIVE"].includes(e.code)
+    toast.error(messageOf(e), fixable ? { duration: 15000, action: { label: "복구하기", onClick: () => void latest.current.repair(file) } } : undefined)
   }, [])
 
   const load = useCallback(
@@ -184,7 +211,7 @@ export default function App() {
         }
         return true
       } catch (e) {
-        if (turn === loading.current) report(e)
+        if (turn === loading.current) report(e, next.kind === "archive" ? next.file : undefined)
         return false
       }
     },
@@ -230,8 +257,18 @@ export default function App() {
     }
   }
 
-  const latest = useRef({ show, goPath, runTask })
-  latest.current = { show, goPath, runTask }
+  const repair = async (file: string) => {
+    if (modal || job || ask) return
+    try {
+      const result = await work(`${baseName(file)} 복구하는 중`, (id) => call("repair", { archive: file }, id))
+      setModal({ type: "repaired", result })
+      if (!inArchive) await refresh()
+    } catch (e) {
+      report(e)
+    }
+  }
+
+  latest.current = { show, goPath, runTask, repair }
   useEffect(() => {
     call("initial", undefined).then(async (info) => {
       setEngine(info.engine)
@@ -302,7 +339,9 @@ export default function App() {
   }
 
   const here = place.kind === "disk" ? place.dir : parentDir(place.file)
-  const nearby = !here || (inArchive && !archive?.writable && /\\dotori-open-/.test(here)) ? home : here
+  // An archive that was opened from inside another one is only a temporary copy.
+  const isCopy = inArchive && !archive?.writable && /\\dotori-open-/.test(here)
+  const nearby = !here || isCopy ? home : here
   const pickedArchives = place.kind === "disk" ? picked.filter((r) => !r.folder && isArchive(r.name)) : []
   const onlyArchives = pickedArchives.length > 0 && pickedArchives.length === picked.length
   const canWrite = place.kind === "disk" ? Boolean(place.dir) : Boolean(archive?.writable)
@@ -331,20 +370,25 @@ export default function App() {
 
   const doExtract = async (m: Extract<Modal, { type: "extract" }>, c: ExtractChoice) => {
     setModal(null)
+    let current = ""
     try {
       let dest = c.dest
-      for (const file of m.archives)
+      for (const file of m.archives) {
+        current = file
         dest = await unlock(file, (password) =>
           work(`${baseName(file)} 푸는 중`, (id) =>
             call("extract", { archive: file, items: m.items, base: m.base, dest: c.dest, overwrite: c.overwrite, smart: c.smart, keepOrigin: settings.keepOrigin, password }, id)
           )
         )
+        if (c.trash) await call("trashArchive", { file })
+      }
       if (m.archives.length > 1) dest = c.dest
-      toast.success("압축을 풀었습니다.", { description: dest, action: { label: "폴더 열기", onClick: () => void call("showFolder", { dir: dest }) } })
+      toast.success(c.trash ? "압축을 풀고 압축 파일은 휴지통으로 옮겼습니다." : "압축을 풀었습니다.", { description: dest, action: { label: "폴더 열기", onClick: () => void call("showFolder", { dir: dest }) } })
       if (c.openAfter) await call("showFolder", { dir: dest })
       if (!inArchive) await refresh()
+      else if (c.trash) await show({ kind: "disk", dir: here })
     } catch (e) {
-      report(e)
+      report(e, current)
     }
   }
 
@@ -365,12 +409,28 @@ export default function App() {
     if (m.move || !inArchive) await refresh()
   }
 
-  const doCompress = async (m: Extract<Modal, { type: "compress" }>, c: CompressChoice) => {
+  // One archive for each file, named after it. Files that differ only in their ending keep it in the name.
+  const compressEach = async (files: string[], c: CompressChoice, { dest, file: fileExt, folder: folderExt }: NonNullable<CompressExtra["each"]>) => {
+    const folders = await Promise.all(files.map(async (f) => (await call("resolve", { target: f })) === "folder"))
+    const names = files.map((f, i) => (folders[i] ? baseName(f) : stem(baseName(f))))
+    const shared = (name: string) => names.filter((n) => n.toLowerCase() === name.toLowerCase()).length > 1
+    let made = ""
+    for (const [i, file] of files.entries()) {
+      const archive = joinPath(dest, `${shared(names[i]) ? baseName(file) : names[i]}.${folders[i] ? folderExt : fileExt}`)
+      made = await work(`${baseName(file)} 압축하는 중 (${i + 1}/${files.length})`, (id) => call("add", { ...c, archive, files: [file], create: true, unique: true }, id))
+    }
+    return made
+  }
+
+  const doCompress = async (m: Extract<Modal, { type: "compress" }>, c: CompressChoice, { each, remember }: CompressExtra) => {
     try {
-      await work(`${baseName(c.archive)} 만드는 중`, (id) => call("add", { ...c, files: m.files, create: true }, id))
+      const last = each
+        ? await compressEach(m.files, c, each)
+        : await work(`${baseName(c.archive)} 만드는 중`, (id) => call("add", { ...c, files: m.files, create: true }, id))
       setModal(null)
-      const made = c.volume ? `${c.archive}.001` : c.archive
-      toast.success("압축했습니다.", { description: baseName(made), action: { label: "위치 열기", onClick: () => void call("reveal", { file: made }) } })
+      if (remember && c.password) await call("addPassword", { name: each ? `${baseName(each.dest)} 압축 파일` : baseName(c.archive), password: c.password }).catch(() => toast.error("암호를 저장하지 못했습니다."))
+      const made = c.volume ? `${last}.001` : last
+      toast.success(each ? `압축 파일 ${m.files.length}개를 만들었습니다.` : "압축했습니다.", { description: each ? each.dest : baseName(made), action: { label: "위치 열기", onClick: () => void call("reveal", { file: made }) } })
       if (!inArchive) await refresh()
     } catch (e) {
       if (e instanceof ApiError && e.code === "EXISTS") setModal({ ...m, error: e.message })
@@ -383,11 +443,15 @@ export default function App() {
 
   const doTest = async () => {
     const files = place.kind === "archive" ? [place.file] : pickedArchives.map((r) => r.path)
+    let current = ""
     try {
-      for (const file of files) await unlock(file, (password) => work(`${baseName(file)} 검사 중`, (id) => call("test", { archive: file, password }, id)))
+      for (const file of files) {
+        current = file
+        await unlock(file, (password) => work(`${baseName(file)} 검사 중`, (id) => call("test", { archive: file, password }, id)))
+      }
       toast.success("오류가 없습니다.", { description: files.length === 1 ? baseName(files[0]) : `압축 파일 ${files.length}개` })
     } catch (e) {
-      report(e)
+      report(e, current)
     }
   }
 
@@ -475,6 +539,7 @@ export default function App() {
     }
   }
 
+  const zip = place.kind === "archive" ? (archive?.type === "zip" && !isCopy ? place.file : null) : picked.length === 1 && !picked[0].folder && isZip(picked[0].name) ? picked[0].path : null
   const previews = picked.length === 1 && canPreview(picked[0]) ? rows.filter(canPreview) : []
   const act = {
     preview: { label: "미리 보기", icon: EyeIcon, keys: "Space", enabled: previews.length > 0, run: () => setModal({ type: "preview", rows: previews, start: previews.indexOf(picked[0]) }) },
@@ -498,6 +563,8 @@ export default function App() {
     info: { label: "속성", icon: InfoIcon, keys: "Alt+Enter", enabled: picked.length === 1 || (inArchive && !picked.length), run: () => setModal({ type: "properties", row: picked[0] ?? null }) },
     rename: { label: "이름 바꾸기", icon: PencilIcon, keys: "F2", enabled: picked.length === 1 && canWrite, run: () => setModal({ type: "rename", row: picked[0] }) },
     hash: { label: "해시 계산", icon: HashIcon, enabled: !inArchive && picked.length > 0 && picked.every((r) => !r.folder), run: () => setModal({ type: "hash", files: picked.map((r) => r.path) }) },
+    repair: { label: "손상된 ZIP 복구", icon: WrenchIcon, enabled: zip !== null, run: () => void (zip && repair(zip)) },
+    passwords: { label: "암호 관리", icon: KeyRoundIcon, enabled: true, run: () => setModal({ type: "passwords" }) },
     folder: { label: "새 폴더", icon: FolderPlusIcon, enabled: !inArchive && Boolean(here), run: () => setModal({ type: "folder" }) },
     refresh: { label: "새로 고침", icon: RefreshCwIcon, keys: "Ctrl+R", enabled: true, run: () => void refresh() },
     settings: { label: "설정", icon: SettingsIcon, enabled: true, run: () => setModal({ type: "settings" }) },
@@ -606,7 +673,7 @@ export default function App() {
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-56">
-            {menuItems(DropdownMenuItem, [act.preview, act.folder, act.rename, act.hash])}
+            {menuItems(DropdownMenuItem, [act.preview, act.folder, act.rename, act.hash, act.repair])}
             <DropdownMenuSub>
               <DropdownMenuSubTrigger disabled={archive?.type !== "zip"} className="data-[disabled]:pointer-events-none data-[disabled]:opacity-50">
                 <LanguagesIcon />
@@ -623,7 +690,7 @@ export default function App() {
               </DropdownMenuSubContent>
             </DropdownMenuSub>
             <DropdownMenuSeparator />
-            {menuItems(DropdownMenuItem, [act.refresh, act.settings])}
+            {menuItems(DropdownMenuItem, [act.refresh, act.passwords, act.settings])}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -707,6 +774,7 @@ export default function App() {
           mode="extract"
           what={modal.items.length ? `선택한 ${modal.items.length}개 항목` : modal.archives.length > 1 ? `압축 파일 ${modal.archives.length}개` : baseName(modal.archives[0])}
           whole={!modal.items.length}
+          canTrash={!isCopy}
           dest={modal.dest}
           settings={settings}
           onSubmit={(c) => doExtract(modal, c)}
@@ -724,7 +792,7 @@ export default function App() {
           onClose={() => setModal(null)}
         />
       )}
-      {modal?.type === "compress" && <CompressDialog key={modal.files.length} {...modal} engine={engine} onSubmit={(c) => doCompress(modal, c)} onClose={() => setModal(null)} />}
+      {modal?.type === "compress" && <CompressDialog key={modal.files.length} {...modal} engine={engine} onSubmit={(c, extra) => doCompress(modal, c, extra)} onClose={() => setModal(null)} />}
       {modal?.type === "delete" && <DeleteDialog rows={modal.rows} permanent={inArchive} onConfirm={() => doDelete(modal.rows)} onClose={() => setModal(null)} />}
       {modal?.type === "rename" && <NameDialog title="이름 바꾸기" submit="바꾸기" initial={modal.row.name} onSubmit={(n) => doName(n, modal.row)} onClose={() => setModal(null)} />}
       {modal?.type === "folder" && <NameDialog title="새 폴더" submit="만들기" initial="" onSubmit={(n) => doName(n, null)} onClose={() => setModal(null)} />}
@@ -732,6 +800,17 @@ export default function App() {
       {modal?.type === "hash" && <HashDialog files={modal.files} onClose={() => setModal(null)} />}
       {modal?.type === "preview" && <PreviewDialog rows={modal.rows} start={modal.start} load={loadPreview} onClose={() => setModal(null)} />}
       {edited[0] && !job && !ask && <SaveBackDialog key={edited[0].id} item={edited[0]} onAnswer={(save) => doSaveBack(edited[0], save)} />}
+      {modal?.type === "passwords" && <PasswordsDialog onClose={() => setModal(null)} />}
+      {modal?.type === "repaired" && (
+        <RepairedDialog
+          result={modal.result}
+          onOpen={() => {
+            setModal(null)
+            void show({ kind: "archive", file: modal.result.archive, inner: "" })
+          }}
+          onClose={() => setModal(null)}
+        />
+      )}
       {modal?.type === "settings" && <SettingsDialog settings={settings} micaAvailable={micaAvailable} engine={engine} onChange={update} onClose={() => setModal(null)} />}
       {job && <JobDialog title={job.title} percent={job.percent} onCancel={() => window.sevenZip.cancel(job.id)} />}
       {ask && <PasswordDialog key={String(ask.wrong) + ask.file} file={ask.file} wrong={ask.wrong} onAnswer={ask.answer} />}

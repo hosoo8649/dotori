@@ -37,7 +37,7 @@ for (const file of ["7z.exe", "7z.dll", "7z.sfx", "License.txt"]) {
 }
 // Explorer shows this for .zip files. It cannot read icons inside app.asar.
 fs.copyFileSync(path.join(root, "public", "zip-file.ico"), path.join(out, "resources", "zip-file.ico"))
-// Only WebGPU needs this 25 MB file, and the app does not use WebGPU.
-fs.rmSync(path.join(out, "dxcompiler.dll"), { force: true })
+// Only WebGPU and WebGL need these 31 MB, and the app uses neither.
+for (const file of ["dxcompiler.dll", "vk_swiftshader.dll", "vk_swiftshader_icd.json", "vulkan-1.dll"]) fs.rmSync(path.join(out, file), { force: true })
 fs.rmSync(stage, { recursive: true, force: true })
 console.log(path.relative(root, out))

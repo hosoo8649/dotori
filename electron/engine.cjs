@@ -4,6 +4,7 @@ const fs = require("node:fs")
 const fsp = require("node:fs/promises")
 const os = require("node:os")
 const path = require("node:path")
+const rebuildZip = require("./repair.cjs")
 
 const MAX_LEVEL = 9
 const WRITABLE_TYPES = new Set(["zip", "7z", "tar", "wim"])
@@ -43,7 +44,7 @@ function classifyFailure(text, code) {
     return new EngineError("NO_SPACE", "디스크 공간이 부족합니다.")
   if (/Access is denied|액세스가 거부/i.test(text))
     return new EngineError("ACCESS", "이 위치에 접근할 권한이 없습니다.")
-  if (/CRC Failed|Data Error|Unexpected end/i.test(text))
+  if (/CRC Failed|Data Error|Headers Error|Unexpected end/i.test(text))
     return new EngineError("DAMAGED", "압축 파일의 일부가 손상되었습니다.")
   if (/Not implemented|Unsupported/i.test(text))
     return new EngineError("UNSUPPORTED", "7-Zip이 지원하지 않는 형식입니다.")
@@ -228,6 +229,26 @@ async function openArchive(file, password) {
   }
 }
 
+// Every file of an archive that was saved in several parts, so that all of them can be thrown away together.
+async function partsOf(file) {
+  const { dir, base } = path.parse(file)
+  const numbered = [
+    [/\.\d{3}$/, /^\.\d{3}$/],
+    [/\.part\d+\.rar$/i, /^\.part\d+\.rar$/i],
+  ]
+  // These names do not tell whether there are more parts, only the archive does.
+  const plain = [
+    [/\.zip$/i, /^\.(zip|z\d\d)$/i],
+    [/\.rar$/i, /^\.(rar|r\d\d)$/i],
+  ]
+  const fits = ([own]) => own.test(base)
+  const rule = numbered.find(fits) ?? ((await openArchive(file).catch(() => null))?.parts && plain.find(fits))
+  if (!rule) return [file]
+  const stem = base.replace(rule[0], "")
+  const names = (await fsp.readdir(dir)).filter((n) => n.toLowerCase().startsWith(stem.toLowerCase()) && rule[1].test(n.slice(stem.length)))
+  return names.map((n) => path.join(dir, n))
+}
+
 const isInside = (parent, child) => {
   const rel = path.relative(parent, child)
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))
@@ -284,8 +305,10 @@ async function ownFolder(archive, dest, overwrite) {
 }
 
 // Tries the password on one locked file first, because a wrong one would otherwise leave empty files behind.
-async function checkPassword(entries, archive, password, ctx) {
-  const locked = entries.find((e) => e.encrypted && !e.folder && e.size > 0)
+async function checkPassword({ entries, solid }, archive, password, ctx) {
+  const files = entries.filter((e) => e.encrypted && !e.folder && e.size > 0)
+  // The first one is reached soonest in a solid archive, the smallest one is quickest in others.
+  const locked = solid || !files.length ? files[0] : files.reduce((a, b) => (b.packed < a.packed ? b : a))
   if (locked) await withListFile([locked.path], (list) => run(["t", archive, "-y", "-spd", ...nameArgs(archive), list], { password, signal: ctx.signal }))
 }
 
@@ -294,8 +317,9 @@ async function checkPassword(entries, archive, password, ctx) {
 async function extract({ archive, items = [], base = "", dest, overwrite = "rename", smart = false, own = false, keepOrigin = true, password }, ctx = {}) {
   const flag = OVERWRITE_FLAGS[overwrite]
   if (!flag) throw new EngineError("BAD_REQUEST", "알 수 없는 덮어쓰기 방식입니다.")
-  const { entries } = await openArchive(archive, password)
-  await checkPassword(entries, archive, password, ctx)
+  const info = await openArchive(archive, password)
+  const { entries } = info
+  await checkPassword(info, archive, password, ctx)
   if (!items.length && (own || (smart && needsFolder(entries)))) dest = await ownFolder(archive, dest, overwrite)
   await fsp.mkdir(dest, { recursive: true })
   const unpack = (target, list) =>
@@ -343,7 +367,10 @@ async function readInfo() {
   return infoCache
 }
 
-async function add({ archive, files, format, level = 5, password, encryptNames = false, volume, sfx = false, create = false, cwd }, ctx = {}) {
+// Returns the path of the archive. unique gives a new archive another name when its name is taken.
+async function add({ archive, files, format, level = 5, password, encryptNames = false, volume, sfx = false, create = false, unique = false, cwd }, ctx = {}) {
+  const { dir, name, ext } = path.parse(archive)
+  for (let n = 1; unique && (fs.existsSync(archive) || fs.existsSync(`${archive}.001`)); n++) archive = path.join(dir, `${name}_${n}${ext}`)
   if (create && (fs.existsSync(archive) || fs.existsSync(`${archive}.001`))) throw new EngineError("EXISTS", "같은 이름의 압축 파일이 이미 있습니다.")
   if (!files?.length) throw new EngineError("BAD_REQUEST", "추가할 파일이 없습니다.")
   const info = await engineInfo()
@@ -351,6 +378,8 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
   if (!spec) throw new EngineError("UNSUPPORTED", "이 형식으로는 압축할 수 없습니다.")
   if (!cwd && files.some((f) => isInside(f, archive))) throw new EngineError("CONFLICT", "압축 파일을 자기 자신 안에 넣을 수 없습니다.")
   if (password && format !== "zip" && format !== "7z") throw new EngineError("UNSUPPORTED", "이 형식은 암호를 지원하지 않습니다.")
+  // Programs do not agree on how other letters are turned into a ZIP password, so 7-Zip refuses them.
+  if (password && format === "zip" && /[^\x20-\x7e]/.test(password)) throw new EngineError("BAD_PASSWORD", "ZIP 암호에는 영문, 숫자, 기호만 쓸 수 있습니다. 한글 암호를 쓰려면 7Z 형식을 골라 주세요.")
   if (volume && !/^\d+[kmg]$/.test(volume)) throw new EngineError("BAD_REQUEST", "분할 크기가 올바르지 않습니다.")
   const pack = async (target, type, list) => {
     const args = [target, `-t${type}`, "-spd", "-y"]
@@ -363,12 +392,16 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
     await withListFile(list, (file) => run(["a", ...args, file], { password, passwordTwice: true, cwd, ...ctx }))
   }
   // gzip, xz and similar hold one file, so several files or a folder are packed into a tar first.
-  if (!spec.single || (files.length === 1 && (await fsp.stat(files[0])).isFile())) return pack(archive, format, files)
+  if (!spec.single || (files.length === 1 && (await fsp.stat(files[0])).isFile())) {
+    await pack(archive, format, files)
+    return archive
+  }
   const staging = await fsp.mkdtemp(path.join(os.tmpdir(), "dotori-tar-"))
   try {
     const tar = path.join(staging, `${archiveStem(archive)}.tar`)
     await pack(tar, "tar", files)
     await pack(archive, format, [tar])
+    return archive
   } finally {
     await fsp.rm(staging, { recursive: true, force: true })
   }
@@ -444,6 +477,59 @@ async function test({ archive, password }, ctx = {}) {
   await run(["t", archive, "-y"], { password, ...ctx })
 }
 
+// The first of these passwords that opens the archive, or null.
+async function matchPassword({ archive, passwords }, ctx = {}) {
+  for (const password of passwords) {
+    try {
+      await checkPassword(await openArchive(archive, password), archive, password, ctx)
+      return password
+    } catch (e) {
+      if (e.code !== "WRONG_PASSWORD") throw e
+    }
+  }
+  return null
+}
+
+// What Windows wrote on a downloaded file. It has to go along to whatever comes out of that file.
+const originOf = (file) => fsp.readFile(`${file}:Zone.Identifier`).catch(() => null)
+
+// Saves the files of a damaged ZIP that are still whole into a new ZIP next to it.
+async function repair({ archive }, ctx = {}) {
+  const { dir, name } = path.parse(archive)
+  const stage = await fsp.mkdtemp(path.join(dir, ".dotori-")).catch(() => {
+    throw new EngineError("ACCESS", "이 위치에 파일을 만들 권한이 없습니다. 압축 파일을 다른 폴더로 옮긴 뒤 다시 해 주세요.")
+  })
+  try {
+    const copy = path.join(stage, "repaired.zip")
+    const { files, lost } = await rebuildZip(archive, copy, ctx).catch((e) => {
+      throw ctx.signal?.aborted ? new EngineError("CANCELLED", "작업을 취소했습니다.") : e.code === "ENOSPC" ? new EngineError("NO_SPACE", "디스크 공간이 부족합니다.") : e
+    })
+    let saved = files.filter((f) => !f.folder).length
+    if (!saved) throw new EngineError("DAMAGED", "살릴 수 있는 파일을 찾지 못했습니다.")
+    // Rarer ways of packing are checked by the engine, one file at a time.
+    const doubtful = files.some((f) => !f.checked && !f.locked) ? (await openArchive(copy)).entries.filter((_, i) => !files[i].checked && !files[i].locked) : []
+    for (const { path: item } of doubtful) {
+      try {
+        await withListFile([item], (list) => run(["t", copy, "-y", "-spd", list], { signal: ctx.signal }))
+      } catch (e) {
+        if (e.code === "CANCELLED") throw e
+        await remove({ archive: copy, items: [item] }, ctx)
+        lost.push(item)
+        saved--
+      }
+    }
+    if (!saved) throw new EngineError("DAMAGED", "살릴 수 있는 파일을 찾지 못했습니다.")
+    const origin = await originOf(archive)
+    if (origin) await fsp.writeFile(`${copy}:Zone.Identifier`, origin)
+    let target = path.join(dir, `${name} (복구됨).zip`)
+    if (fs.existsSync(target)) target = await freeName(target)
+    await fsp.rename(copy, target)
+    return { archive: target, saved, lost, locked: files.filter((f) => f.locked).length }
+  } finally {
+    await fsp.rm(stage, { recursive: true, force: true })
+  }
+}
+
 async function transferFiles({ files, dest, overwrite = "rename", move = false }, ctx = {}) {
   await fsp.mkdir(dest, { recursive: true })
   for (const [i, file] of files.entries()) {
@@ -487,4 +573,4 @@ async function listDir(dir) {
   return rows.filter((r) => r && r.name.toLowerCase() !== "desktop.ini")
 }
 
-module.exports = { EngineError, joined, locateEngine, engineInfo, setCodepage, openArchive, readItem, extract, add, replaceItem, remove, test, hash, rename, makeFolder, transferFiles, listDir, isInside }
+module.exports = { EngineError, joined, locateEngine, engineInfo, partsOf, setCodepage, openArchive, readItem, extract, add, replaceItem, remove, test, matchPassword, repair, hash, rename, makeFolder, transferFiles, listDir, isInside }

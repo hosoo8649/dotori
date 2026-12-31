@@ -228,13 +228,47 @@ const start = (profile, ...args) => {
   })
 }
 
+test("uses the graphics card only after a very large window", async () => {
+  for (const [pixels, card] of [[2e6, false], [8e6, true]]) {
+    fs.mkdirSync(at(`card-${card}`))
+    fs.writeFileSync(at(`card-${card}`, "window.json"), JSON.stringify({ x: 60, y: 50, width: 900, height: 600, maximized: false, pixels }))
+    const second = await _electron.launch({ args: [path.join(__dirname, ".."), `--user-data-dir=${at(`card-${card}`)}`, "--inactive", at("원본")] })
+    await (await second.firstWindow()).locator("tr[data-row]").first().waitFor()
+    assert.equal(await second.evaluate(({ app: a }) => a.isHardwareAccelerationEnabled()), card)
+    await second.close()
+    assert.ok(JSON.parse(fs.readFileSync(at(`card-${card}`, "window.json"), "utf8")).pixels > 400000)
+  }
+})
+
 test("Explorer menu: extracts and closes by itself", async () => {
   fs.mkdirSync(at("메뉴"))
   await engine.add({ archive: at("메뉴", "둘.zip"), files: [at("추가.txt"), at("일본 자료.zip")], format: "zip" })
   await start("menu-profile", "--extract-here", at("메뉴", "둘.zip"))
   assert.deepEqual(fs.readdirSync(at("메뉴", "둘")).sort(), ["일본 자료.zip", "추가.txt"])
+  // Without a window from the second time on, when the settings are known.
+  fs.rmSync(at("menu-profile", "window.json"))
   await start("menu-profile", "--extract-folder", at("메뉴", "둘.zip"))
   assert.ok(fs.existsSync(at("메뉴", "둘_1", "추가.txt")))
+  assert.ok(!fs.existsSync(at("menu-profile", "window.json")))
+  // When the window comes while the job is running, it joins in instead of extracting again.
+  await start("menu-profile", "--patience=1", "--extract-folder", at("메뉴", "둘.zip"))
+  assert.ok(fs.existsSync(at("menu-profile", "window.json")))
+  assert.deepEqual(fs.readdirSync(at("메뉴")).sort(), ["둘", "둘.zip", "둘_1", "둘_2"])
+})
+
+test("Explorer menu: several archives at once, and one that needs a password", async () => {
+  const names = ["하나", "셋", "넷", "다섯"]
+  for (const n of names) await engine.add({ archive: at("메뉴", `${n}.zip`), files: [at("추가.txt"), at("일본 자료.zip")], format: "zip" })
+  await Promise.all(names.map((n) => start("menu-profile", "--extract-here", at("메뉴", `${n}.zip`))))
+  for (const n of names) assert.deepEqual(fs.readdirSync(at("메뉴", n)).sort(), ["일본 자료.zip", "추가.txt"], n)
+  await engine.add({ archive: at("메뉴", "비밀.7z"), files: [at("추가.txt")], format: "7z", password: "pw", encryptNames: true })
+  const second = await _electron.launch({ args: [path.join(__dirname, ".."), `--user-data-dir=${at("menu-profile")}`, "--inactive", "--extract-folder", at("메뉴", "비밀.7z")] })
+  const closed = second.waitForEvent("close")
+  const ask = (await second.firstWindow()).getByRole("dialog")
+  await ask.getByLabel("암호", { exact: true }).fill("pw")
+  await ask.getByRole("button", { name: "확인", exact: true }).click()
+  await closed
+  assert.deepEqual(fs.readdirSync(at("메뉴", "비밀")), ["추가.txt"])
 })
 
 test("Explorer menu: several files arrive as one task in the open window", async () => {
@@ -277,6 +311,114 @@ test("compresses files from disk with a password", async () => {
   await dialog().getByRole("button", { name: "압축하기", exact: true }).click()
   await dialog().getByRole("alert").waitFor()
   await page.keyboard.press("Escape")
+})
+
+test("a damaged ZIP: the error offers a repair, which names what was lost", async () => {
+  fs.mkdirSync(at("손상"))
+  for (const n of ["하나", "둘", "셋"]) fs.writeFileSync(at("손상", `${n}.txt`), `${n} `.repeat(3000) + crypto.randomBytes(3000).toString("hex"))
+  await engine.add({ archive: at("손상", "자료.zip"), files: ["하나", "둘", "셋"].map((n) => at("손상", `${n}.txt`)), format: "zip" })
+  const whole = fs.readFileSync(at("손상", "자료.zip"))
+  fs.writeFileSync(at("손상", "자료.zip"), whole.subarray(0, whole.lastIndexOf("PK\x03\x04") + 500))
+  await goTo(at("손상"))
+  await row("자료.zip").dblclick()
+  await page.locator("[data-sonner-toast]").getByRole("button", { name: "복구하기" }).click()
+  await dialog().getByText("살리지 못한 파일 1개").waitFor()
+  await shot("14-repaired")
+  await button("열어 보기").click()
+  await page.getByRole("heading", { name: "자료 (복구됨).zip" }).waitFor()
+  assert.equal(await page.locator("tr[data-row]").count(), 2)
+  // The same is in the menu, for a ZIP that is only selected.
+  await goTo(at("손상"))
+  await row("자료 (복구됨).zip").click()
+  await button("더 보기").click()
+  await page.getByRole("menuitem", { name: "손상된 ZIP 복구" }).click()
+  await dialog().getByText("모든 파일을 살렸습니다").waitFor()
+  await button("닫기").click()
+})
+
+const manage = async () => {
+  await button("더 보기").click()
+  await page.getByRole("menuitem", { name: "암호 관리" }).click()
+}
+test("saved passwords: kept locked, used without asking, shown and deleted", async () => {
+  const files = [at("추가.txt")]
+  await engine.add({ archive: at("손상", "하나.7z"), files, format: "7z", password: "첫 암호", encryptNames: true })
+  await engine.add({ archive: at("손상", "둘.7z"), files, format: "7z", password: "첫 암호", encryptNames: true })
+  await engine.add({ archive: at("손상", "셋.zip"), files, format: "zip", password: "second" })
+  await goTo(at("손상", "하나.7z"))
+  await dialog().getByLabel("암호", { exact: true }).fill("첫 암호")
+  await dialog().getByRole("switch", { name: "이 암호 저장해 두기" }).click()
+  await shot("15-password-remember")
+  await button("확인").click()
+  await row("추가.txt").waitFor()
+  await goTo(at("손상", "둘.7z"))
+  await page.getByRole("heading", { name: "둘.7z" }).waitFor()
+  await row("추가.txt").waitFor()
+  await manage()
+  await dialog().getByText("하나.7z").waitFor()
+  await dialog().getByLabel("이름", { exact: true }).fill("회사 자료")
+  await dialog().getByLabel("암호", { exact: true }).fill("second")
+  await button("저장").click()
+  await dialog().getByText("회사 자료").waitFor()
+  assert.equal(await dialog().getByText("첫 암호").count(), 0)
+  await button("하나.7z 보기").click()
+  await dialog().getByText("첫 암호").waitFor()
+  await shot("16-passwords")
+  const stored = fs.readFileSync(at("profile", "passwords.dat"))
+  for (const word of ["second", "첫 암호", "회사"]) assert.ok(!stored.includes(word))
+  await page.keyboard.press("Escape")
+  // Asked for only when a file is unpacked, because the names in a ZIP are not locked.
+  await goTo(at("손상", "셋.zip"))
+  await page.getByRole("heading", { name: "셋.zip" }).waitFor()
+  await tool("테스트").click()
+  await toast("오류가 없습니다")
+  await manage()
+  await button("하나.7z 지우기").click()
+  await dialog().getByText("하나.7z").waitFor({ state: "detached" })
+  await page.keyboard.press("Escape")
+})
+
+test("one archive for each file, with a saved password; Korean ZIP passwords are explained", async () => {
+  await goTo(at("손상"))
+  await row("하나.txt").click()
+  await row("둘.txt").click({ modifiers: ["Control"] })
+  await tool("압축하기").click()
+  await dialog().getByRole("switch", { name: "파일마다 따로 압축하기" }).click()
+  await dialog().getByLabel("암호 (선택)").fill("한글")
+  await dialog().getByText("한글 암호를 쓰려면 7Z").waitFor()
+  assert.ok(await dialog().getByRole("button", { name: "압축하기", exact: true }).isDisabled())
+  await button("저장된 암호에서 고르기").click()
+  await page.getByRole("menuitem", { name: "회사 자료" }).click()
+  await page.waitForFunction(() => document.getElementById("password").value === "second")
+  await shot("17-compress-each")
+  await dialog().getByRole("button", { name: "압축하기", exact: true }).click()
+  await toast("압축 파일 2개를 만들었습니다")
+  for (const n of ["하나", "둘"]) {
+    assert.deepEqual((await engine.openArchive(at("손상", `${n}.zip`))).entries.map((e) => e.path), [`${n}.txt`])
+    await engine.test({ archive: at("손상", `${n}.zip`), password: "second" })
+  }
+})
+
+test("throws the archive away after extracting, only when asked to", async () => {
+  await engine.add({ archive: at("손상", "나눔.7z"), files: [at("원본", "새 폴더", "B사 구축 사례.pdf")], format: "7z", volume: "1m" })
+  const trashed = async () => (await app.evaluate(() => globalThis.calls)).filter(([k, p]) => k === "trash" && /나눔/.test(p)).map(([, p]) => path.basename(p))
+  await button("더 보기").click()
+  await page.getByRole("menuitem", { name: "새로 고침" }).click()
+  await row("나눔.7z.001").click()
+  await tool("압축 풀기").click()
+  await dialog().getByLabel("저장할 위치").fill(at("버리기"))
+  const box = dialog().getByRole("switch", { name: "다 풀면 압축 파일 버리기" })
+  assert.equal(await box.getAttribute("aria-checked"), "false")
+  await option("같은 이름의 파일이 있으면", "건너뛰기")
+  assert.equal(await box.count(), 0)
+  await option("같은 이름의 파일이 있으면", /둘 다/)
+  await box.click()
+  await shot("18-extract-trash")
+  assert.deepEqual(await trashed(), [])
+  await dialog().getByRole("button", { name: "압축 풀기", exact: true }).click()
+  await toast("압축 파일은 휴지통으로 옮겼습니다")
+  assert.ok(fs.existsSync(at("버리기", "B사 구축 사례.pdf")))
+  assert.deepEqual(await trashed(), fs.readdirSync(at("손상")).filter((n) => n.startsWith("나눔")).sort())
 })
 
 test("search in an archive reaches the folders below", async () => {
@@ -337,7 +479,7 @@ test("trash asks first, filter and folders work", async () => {
   await page.keyboard.press("Delete")
   await page.getByRole("alertdialog").getByRole("button", { name: "휴지통으로 이동" }).click()
   await toast("휴지통으로 옮겼습니다")
-  assert.deepEqual((await app.evaluate(() => globalThis.calls)).filter(([k]) => k === "trash"), [["trash", at("원본", "새 폴더", "안내.txt")]])
+  assert.deepEqual((await app.evaluate(() => globalThis.calls)).filter(([k, p]) => k === "trash" && !/나눔/.test(p)), [["trash", at("원본", "새 폴더", "안내.txt")]])
   await page.getByLabel("이 폴더에서 찾기").fill("사례")
   assert.equal(await page.locator("tr[data-row]").count(), 2)
   await page.getByLabel("이 폴더에서 찾기").fill("없는 이름")
@@ -366,6 +508,19 @@ test("dark mode and the narrow window", async () => {
   await shot("9-dark")
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(720, 480))
   await shot("10-narrow")
+  // The tallest dialog in the smallest window: everything in it can still be reached.
+  await goTo(at("손상"))
+  await row("하나.txt").click()
+  await row("둘.txt").click({ modifiers: ["Control"] })
+  await button("압축하기").click()
+  await option("형식", /7Z/)
+  await dialog().getByLabel("암호 (선택)").fill("x")
+  await shot("19-narrow-compress")
+  const submit = dialog().getByRole("button", { name: "압축하기", exact: true })
+  await submit.scrollIntoViewIfNeeded()
+  const [button1, height] = [await submit.boundingBox(), await page.evaluate(() => innerHeight)]
+  assert.ok(button1.y >= 0 && button1.y + button1.height <= height, JSON.stringify(button1))
+  await page.keyboard.press("Escape")
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
   assert.equal(overflow, 0)
 })

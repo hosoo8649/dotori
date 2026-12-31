@@ -41,6 +41,14 @@ for (const ext of ["zip", "7z", "tar"]) {
   })
 }
 
+test("Korean passwords: work for 7z, and are refused with a reason for zip", async () => {
+  const archive = await make("korean.7z", { password: "비밀 번호", encryptNames: true })
+  await engine.test({ archive, password: "비밀 번호" })
+  execFileSync(engine.locateEngine(), ["t", archive, "-p비밀 번호"])
+  await assert.rejects(make("korean.zip", { password: "비밀 번호" }), code("BAD_PASSWORD"))
+  assert.ok(!fs.existsSync(at("korean.zip")))
+})
+
 test("extracting a selection drops the viewed folder from the path", async () => {
   const archive = await make("base.zip")
   await engine.extract({ archive, items: ["새 폴더\\하위"], base: "새 폴더", dest: at("out-base") })

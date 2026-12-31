@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
-import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, EyeIcon, EyeOffIcon, FolderOpenIcon, MonitorIcon, MoonIcon, SunIcon } from "lucide-react"
+import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, EyeIcon, EyeOffIcon, FolderOpenIcon, KeyRoundIcon, MonitorIcon, MoonIcon, SunIcon, Trash2Icon } from "lucide-react"
 import { toast } from "sonner"
 import { RowIcon } from "@/components/file-table"
 import {
@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Progress } from "@/components/ui/progress"
@@ -21,7 +22,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { ApiError, call, messageOf, type Archive, type Edited, type Engine, type HashRow, type Overwrite, type Preview } from "@/lib/api"
+import { ApiError, call, messageOf, type Archive, type Edited, type Engine, type HashRow, type Overwrite, type Preview, type Repaired, type SavedPassword } from "@/lib/api"
 import { baseName, formatDate, formatSize, joinPath, savedPercent, type Row } from "@/lib/files"
 import type { Settings } from "@/lib/settings"
 
@@ -81,7 +82,7 @@ function FolderField({ value, onChange }: { value: string; onChange: (dir: strin
   )
 }
 
-function PasswordInput({ id, value, onChange, autoFocus }: { id: string; value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
+function PasswordInput({ id, value, onChange, autoFocus, children }: { id: string; value: string; onChange: (v: string) => void; autoFocus?: boolean; children?: ReactNode }) {
   const [visible, setVisible] = useState(false)
   return (
     <div className="flex gap-2">
@@ -89,7 +90,32 @@ function PasswordInput({ id, value, onChange, autoFocus }: { id: string; value: 
       <Button type="button" variant="outline" size="icon" aria-label={visible ? "암호 숨기기" : "암호 보기"} onClick={() => setVisible(!visible)}>
         {visible ? <EyeOffIcon /> : <EyeIcon />}
       </Button>
+      {children}
     </div>
+  )
+}
+
+const REMEMBER = "내 Windows 계정에서만 풀 수 있게 암호화해 둡니다."
+
+function SavedPasswordMenu({ onPick }: { onPick: (password: string) => void }) {
+  const [list, setList] = useState<SavedPassword[] | null>(null)
+  const pick = (id: string) => call("revealPassword", { id }).then((p) => p && onPick(p), (e) => toast.error(messageOf(e)))
+  return (
+    <DropdownMenu onOpenChange={(open) => open && void call("passwords", undefined).then(setList, () => setList([]))}>
+      <DropdownMenuTrigger asChild>
+        <Button type="button" variant="outline" size="icon" aria-label="저장된 암호에서 고르기">
+          <KeyRoundIcon />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-h-64 max-w-72">
+        {list?.map((p) => (
+          <DropdownMenuItem key={p.id} onSelect={() => void pick(p.id)}>
+            <span className="truncate">{p.name}</span>
+          </DropdownMenuItem>
+        ))}
+        {!list?.length && <DropdownMenuItem disabled>저장된 암호가 없습니다</DropdownMenuItem>}
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
 
@@ -135,21 +161,25 @@ const OVERWRITE: [Overwrite, string][] = [
   ["skip", "건너뛰기"],
 ]
 
-export type ExtractChoice = { dest: string; overwrite: Overwrite; smart: boolean; openAfter: boolean }
+export type ExtractChoice = { dest: string; overwrite: Overwrite; smart: boolean; openAfter: boolean; trash: boolean }
 
 export function ExtractDialog({
   mode,
   what,
   dest: initial,
   whole,
+  canTrash = false,
   settings,
   onSubmit,
   onClose,
-}: Base & { mode: "extract" | "copy" | "move"; what: string; dest: string; whole: boolean; settings: Settings; onSubmit: (c: ExtractChoice) => void }) {
+}: Base & { mode: "extract" | "copy" | "move"; what: string; dest: string; whole: boolean; canTrash?: boolean; settings: Settings; onSubmit: (c: ExtractChoice) => void }) {
   const [dest, setDest] = useState(initial)
   const [overwrite, setOverwrite] = useState<Overwrite>("rename")
   const [smart, setSmart] = useState(settings.smart)
   const [openAfter, setOpenAfter] = useState(settings.openAfter)
+  const [trash, setTrash] = useState(false)
+  // Skipped files exist only in the archive, so it has to stay.
+  const mayTrash = whole && canTrash && overwrite !== "skip"
   const title = { extract: "압축 풀기", copy: "복사", move: "이동" }[mode]
   return (
     <FormDialog
@@ -157,7 +187,7 @@ export function ExtractDialog({
       description={what}
       submit={title}
       disabled={!/^([A-Za-z]:\\|\\\\)/.test(dest.trim())}
-      onSubmit={() => onSubmit({ dest: dest.trim(), overwrite, smart: whole && smart, openAfter })}
+      onSubmit={() => onSubmit({ dest: dest.trim(), overwrite, smart: whole && smart, openAfter, trash: mayTrash && trash })}
       onClose={onClose}
     >
       <FolderField value={dest} onChange={setDest} />
@@ -168,6 +198,7 @@ export function ExtractDialog({
         <div className="grid gap-4 rounded-lg border p-3.5">
           {whole && <Toggle label="스마트 압축 풀기" hint="파일이 여러 개면 새 폴더에 모아서 풉니다." checked={smart} onChange={setSmart} />}
           <Toggle label="다 풀면 폴더 열기" checked={openAfter} onChange={setOpenAfter} />
+          {mayTrash && <Toggle label="다 풀면 압축 파일 버리기" hint="휴지통으로 옮기므로 되돌릴 수 있습니다." checked={trash} onChange={setTrash} />}
         </div>
       )}
     </FormDialog>
@@ -213,6 +244,11 @@ export type CompressChoice = {
   volume?: string
   sfx: boolean
 }
+export type CompressExtra = {
+  // Set when every file gets an archive of its own. A folder can need another ending than a file.
+  each?: { dest: string; file: string; folder: string }
+  remember: boolean
+}
 
 export function CompressDialog({
   files,
@@ -230,7 +266,7 @@ export function CompressDialog({
   name: string
   engine: Engine | null
   error?: string
-  onSubmit: (c: CompressChoice) => void
+  onSubmit: (c: CompressChoice, extra: CompressExtra) => void
 }) {
   const [name, setName] = useState(initial)
   const [dest, setDest] = useState(dir)
@@ -240,13 +276,19 @@ export function CompressDialog({
   const [encryptNames, setEncryptNames] = useState(true)
   const [volume, setVolume] = useState("none")
   const [sfx, setSfx] = useState(false)
+  const [each, setEach] = useState(false)
+  const [remember, setRemember] = useState(false)
 
   const formats = Object.entries(FORMATS).filter(([key]) => engine?.formats.some((f) => f.name === key && f.create))
   const single = engine?.formats.find((f) => f.name === format)?.single
   const lockable = format === "zip" || format === "7z"
   const asExe = sfx && format === "7z"
-  const ext = asExe ? "exe" : `${single && needsTar ? "tar." : ""}${FORMATS[format].ext}`
-  const valid = name.trim() !== "" && !/[\\/:*?"<>|]/.test(name) && dest.trim() !== ""
+  const ending = (tar: boolean) => (asExe ? "exe" : `${single && tar ? "tar." : ""}${FORMATS[format].ext}`)
+  const ext = ending(needsTar)
+  // Programs do not agree on how to read other letters in a ZIP password.
+  const badPassword = format === "zip" && /[^\x20-\x7e]/.test(password)
+  const valid = (each || (name.trim() !== "" && !/[\\/:*?"<>|]/.test(name))) && dest.trim() !== "" && !badPassword
+  const locking = lockable && password !== ""
 
   return (
     <FormDialog
@@ -255,22 +297,33 @@ export function CompressDialog({
       submit="압축하기"
       disabled={!valid}
       onSubmit={() =>
-        onSubmit({
-          archive: joinPath(dest.trim(), `${name.trim()}.${ext}`),
-          format,
-          level: Number(level),
-          password: (lockable && password) || undefined,
-          encryptNames: format === "7z" && encryptNames,
-          volume: volume === "none" ? undefined : volume,
-          sfx: asExe,
-        })
+        onSubmit(
+          {
+            archive: joinPath(dest.trim(), `${name.trim()}.${ext}`),
+            format,
+            level: Number(level),
+            password: locking ? password : undefined,
+            encryptNames: format === "7z" && encryptNames,
+            volume: volume === "none" ? undefined : volume,
+            sfx: asExe,
+          },
+          { each: each ? { dest: dest.trim(), file: ending(false), folder: ending(true) } : undefined, remember: locking && remember }
+        )
       }
       onClose={onClose}
     >
       <Field label="파일 이름" htmlFor="name">
         <div className="flex items-center gap-2">
-          <Input id="name" value={name} autoFocus aria-invalid={Boolean(error)} onChange={(e) => setName(e.target.value)} onFocus={(e) => e.target.select()} />
-          <span className="text-sm text-muted-foreground">.{ext}</span>
+          <Input
+            id="name"
+            value={each ? "각 파일의 이름 그대로" : name}
+            disabled={each}
+            autoFocus
+            aria-invalid={Boolean(error)}
+            onChange={(e) => setName(e.target.value)}
+            onFocus={(e) => e.target.select()}
+          />
+          <span className="text-sm text-muted-foreground">.{each ? FORMATS[format].ext : ext}</span>
         </div>
         {error && (
           <p role="alert" className="text-xs text-destructive">
@@ -291,24 +344,34 @@ export function CompressDialog({
         <Choice id="volume" value={volume} options={VOLUMES} onChange={setVolume} />
       </Field>
       {lockable && (
-        <Field label="암호 (선택)" htmlFor="password" hint={password ? "AES-256으로 암호화합니다. 암호를 잊으면 열 수 없습니다." : undefined}>
-          <PasswordInput id="password" value={password} onChange={setPassword} />
+        <Field label="암호 (선택)" htmlFor="password" hint={password && !badPassword ? "AES-256으로 암호화합니다. 암호를 잊으면 열 수 없습니다." : undefined}>
+          <PasswordInput id="password" value={password} onChange={setPassword}>
+            <SavedPasswordMenu onPick={setPassword} />
+          </PasswordInput>
+          {badPassword && (
+            <p role="alert" className="text-xs text-destructive">
+              ZIP 암호에는 영문, 숫자, 기호만 쓸 수 있습니다. 한글 암호를 쓰려면 7Z 형식을 고르세요.
+            </p>
+          )}
         </Field>
       )}
-      {format === "7z" && (password || engine?.sfx) && (
+      {(files.length > 1 || locking || (format === "7z" && engine?.sfx)) && (
         <div className="grid gap-4 rounded-lg border p-3.5">
-          {password && <Toggle label="파일 이름도 숨기기" checked={encryptNames} onChange={setEncryptNames} />}
-          {engine?.sfx && <Toggle label="자동으로 풀리는 실행 파일(.exe)" hint="받는 사람에게 압축 프로그램이 없어도 됩니다." checked={sfx} onChange={setSfx} />}
+          {files.length > 1 && <Toggle label="파일마다 따로 압축하기" hint={`압축 파일 ${files.length}개를 만듭니다.`} checked={each} onChange={setEach} />}
+          {locking && !badPassword && <Toggle label="이 암호 저장해 두기" hint={REMEMBER} checked={remember} onChange={setRemember} />}
+          {locking && format === "7z" && <Toggle label="파일 이름도 숨기기" checked={encryptNames} onChange={setEncryptNames} />}
+          {format === "7z" && engine?.sfx && <Toggle label="자동으로 풀리는 실행 파일(.exe)" hint="받는 사람에게 압축 프로그램이 없어도 됩니다." checked={sfx} onChange={setSfx} />}
         </div>
       )}
     </FormDialog>
   )
 }
 
-export function PasswordDialog({ file, wrong, onAnswer }: { file: string; wrong: boolean; onAnswer: (password: string | null) => void }) {
+export function PasswordDialog({ file, wrong, onAnswer }: { file: string; wrong: boolean; onAnswer: (password: string | null, remember?: boolean) => void }) {
   const [password, setPassword] = useState("")
+  const [remember, setRemember] = useState(false)
   return (
-    <FormDialog title="암호 입력" description={baseName(file)} submit="확인" disabled={!password} onSubmit={() => onAnswer(password)} onClose={() => onAnswer(null)}>
+    <FormDialog title="암호 입력" description={baseName(file)} submit="확인" disabled={!password} onSubmit={() => onAnswer(password, remember)} onClose={() => onAnswer(null)}>
       <Field label="암호" htmlFor="unlock">
         <PasswordInput id="unlock" value={password} onChange={setPassword} autoFocus />
         {wrong && (
@@ -317,7 +380,111 @@ export function PasswordDialog({ file, wrong, onAnswer }: { file: string; wrong:
           </p>
         )}
       </Field>
+      <Toggle label="이 암호 저장해 두기" hint="다음부터 이 암호로 잠긴 파일을 묻지 않고 엽니다." checked={remember} onChange={setRemember} />
     </FormDialog>
+  )
+}
+
+export function PasswordsDialog({ onClose }: Base) {
+  const [list, setList] = useState<SavedPassword[] | null>(null)
+  const [shown, setShown] = useState<Record<string, string>>({})
+  const [name, setName] = useState("")
+  const [password, setPassword] = useState("")
+  const reload = () => call("passwords", undefined).then(setList, () => toast.error("저장된 암호를 읽지 못했습니다."))
+  useEffect(() => void reload(), [])
+
+  const change = async (run: () => Promise<void>) => {
+    try {
+      await run()
+      await reload()
+      return true
+    } catch (e) {
+      toast.error(messageOf(e))
+      return false
+    }
+  }
+  const add = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!password || !(await change(() => call("addPassword", { name, password })))) return
+    setName("")
+    setPassword("")
+  }
+  const toggle = async (id: string) => {
+    if (id in shown) return setShown(({ [id]: _, ...rest }) => rest)
+    const value = await call("revealPassword", { id }).catch(() => null)
+    if (value !== null) setShown((s) => ({ ...s, [id]: value }))
+  }
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>암호 관리</DialogTitle>
+          <DialogDescription>잠긴 압축 파일을 열 때 여기 있는 암호를 먼저 넣어 봅니다. {REMEMBER}</DialogDescription>
+        </DialogHeader>
+        <form onSubmit={add} className="grid gap-4">
+          <Field label="이름" htmlFor="saved-name">
+            <Input id="saved-name" value={name} placeholder="예: 회사 자료" onChange={(e) => setName(e.target.value)} />
+          </Field>
+          <Field label="암호" htmlFor="saved-password">
+            <PasswordInput id="saved-password" value={password} onChange={setPassword}>
+              <Button type="submit" disabled={!password}>
+                저장
+              </Button>
+            </PasswordInput>
+          </Field>
+        </form>
+        <ul aria-label="저장된 암호" className="max-h-56 overflow-y-auto rounded-lg border">
+          {list?.map((p) => (
+            <li key={p.id} className="flex items-center gap-1 border-b py-1.5 pr-1.5 pl-3 last:border-b-0">
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm">{p.name}</p>
+                {p.id in shown && <p className="font-mono text-xs break-all text-muted-foreground select-text">{shown[p.id]}</p>}
+              </div>
+              <Button variant="ghost" size="icon-sm" aria-label={`${p.name} ${p.id in shown ? "숨기기" : "보기"}`} onClick={() => void toggle(p.id)}>
+                {p.id in shown ? <EyeOffIcon /> : <EyeIcon />}
+              </Button>
+              <Button variant="ghost" size="icon-sm" aria-label={`${p.name} 지우기`} onClick={() => void change(() => call("removePassword", { id: p.id }))}>
+                <Trash2Icon />
+              </Button>
+            </li>
+          ))}
+          {list?.length === 0 && <li className="px-3 py-6 text-center text-sm text-muted-foreground">저장된 암호가 없습니다.</li>}
+        </ul>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function RepairedDialog({ result, onOpen, onClose }: Base & { result: Repaired; onOpen: () => void }) {
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{result.lost.length ? "일부 파일을 살렸습니다" : "모든 파일을 살렸습니다"}</DialogTitle>
+          <DialogDescription className="break-all">
+            {`파일 ${result.saved.toLocaleString("ko")}개를 "${baseName(result.archive)}"에 담았습니다. 원래 파일은 그대로 있습니다.`}
+          </DialogDescription>
+        </DialogHeader>
+        {result.locked > 0 && <p className="text-sm text-muted-foreground">{`암호가 걸린 파일 ${result.locked}개는 온전한지 확인하지 못했습니다. 풀어서 확인해 주세요.`}</p>}
+        {result.lost.length > 0 && (
+          <div className="grid gap-2">
+            <p className="text-sm font-medium">살리지 못한 파일 {result.lost.length}개</p>
+            <ul className="max-h-48 overflow-y-auto rounded-lg border px-3 py-2 text-sm break-all text-muted-foreground select-text">
+              {result.lost.slice(0, 500).map((name) => (
+                <li key={name}>{name}</li>
+              ))}
+              {result.lost.length > 500 && <li>외 {result.lost.length - 500}개</li>}
+            </ul>
+          </div>
+        )}
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            닫기
+          </Button>
+          <Button onClick={onOpen}>열어 보기</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
