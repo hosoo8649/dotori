@@ -513,7 +513,8 @@ test("where not everything is allowed, an archive is never lost", async () => {
     const archive = path.join(dir, "a.zip")
     fs.mkdirSync(dir)
     await engine.add({ archive, files: sources(), format: "zip" })
-    execFileSync("icacls", [dir, "/deny", `*S-1-1-0:(${right})`])
+    if (right === "DE") execFileSync("icacls", [dir, "/deny", "*S-1-1-0:(OI)(IO)(DE)", "/deny", "*S-1-1-0:(DC)"])
+    else execFileSync("icacls", [dir, "/deny", `*S-1-1-0:(${right})`])
     try {
       await job(archive, dir)
     } finally {
@@ -533,6 +534,20 @@ test("where not everything is allowed, an archive is never lost", async () => {
       assert.deepEqual(tree(dir), ["a.zip"])
       assert.deepEqual(fs.readFileSync(archive), before)
     }
+  })
+  // A folder that does not show what is in it, and one where nothing can be renamed or deleted.
+  await refuse("RD", async (archive, dir) => {
+    const job = { archive: path.join(dir, "new.zip"), files: [extra], format: "zip", create: true }
+    assert.equal(await engine.add(job), job.archive)
+    await assert.rejects(engine.add(job), code("EXISTS"))
+    assert.equal(await engine.add({ ...job, unique: true }), path.join(dir, "new_1.zip"))
+  })
+  assert.deepEqual(tree(at("막힘-RD")), ["a.zip", "new.zip", "new_1.zip"])
+  await engine.test({ archive: at("막힘-RD", "new.zip") })
+  await refuse("DE", async (archive, dir) => {
+    const left = await engine.add({ archive: path.join(dir, "new.zip"), files: [extra], format: "zip", create: true }).then(() => null, (e) => e)
+    assert.equal(left?.code, "LEFT")
+    await engine.test({ archive: path.join(dir, left.message.match(/"(.+)"/)[1]) })
   })
   await refuse("AD", async (archive, dir) => {
     await engine.remove({ archive, items: ["root.txt"] })
@@ -588,6 +603,12 @@ test("a file that cannot be read is named, and the others are packed", async () 
     assert.deepEqual((await paths(path.join(dir, "a.zip"))).filter((p) => p.endsWith(".txt")).sort(), ["src\\가.txt", "src\\나.txt"])
     await assert.rejects(engine.add({ archive: path.join(dir, "a.zip"), files: [locked, path.join(dir, "src", "가.txt")], format: "zip" }), partly)
     assert.ok((await paths(path.join(dir, "a.zip"))).includes("가.txt"))
+    // One that would take the place of a file in the archive must not cost the one that is there.
+    const old = put(path.join(dir, "old.zip"), oldZip([["잠긴 파일.txt", "old"], ["b.txt", "b"]]))
+    const before = fs.readFileSync(old)
+    for (const replace of [false, true]) await assert.rejects(engine.add({ archive: old, files: [locked], format: "zip", replace }), code("BUSY"))
+    assert.deepEqual(fs.readFileSync(old), before)
+    fs.rmSync(old)
     await assert.rejects(engine.add({ archive: path.join(dir, "none.zip"), files: [locked], format: "zip", create: true }), partly)
     assert.deepEqual(fs.readdirSync(dir).sort(), ["a.tar.gz", "a.zip", "src"])
   } finally {
@@ -598,7 +619,7 @@ test("a file that cannot be read is named, and the others are packed", async () 
 test("two changes to one archive at the same time are made one after the other", async () => {
   const archive = put(at("동시", "a.zip"), oldZip(Array.from({ length: 12 }, (_, i) => [`${i}.txt`, "x".repeat(2000)])))
   await Promise.all(Array.from({ length: 10 }, (_, i) => engine.remove({ archive: i % 2 ? archive : archive.toUpperCase(), items: [`${i}.txt`] })))
-  assert.deepEqual([await paths(archive), fs.readdirSync(at("동시"))], [["10.txt", "11.txt"], ["a.zip"]])
+  assert.deepEqual([await paths(archive), fs.readdirSync(at("동시")).map((n) => n.toLowerCase())], [["10.txt", "11.txt"], ["a.zip"]])
   await Promise.allSettled([engine.remove({ archive: at("동시", "none.zip"), items: ["a"] }), engine.remove({ archive, items: ["10.txt"] })])
   assert.deepEqual(await paths(archive), ["11.txt"])
 })

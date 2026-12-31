@@ -562,6 +562,10 @@ async function takenNames({ archive, files, password, cwd = "" }) {
     }
     const same = byName.get(name.toLowerCase())
     if (!same) return
+    // The engine would take the old one out and then find that it cannot put the new one in.
+    await fsp.open(file).then((f) => f.close(), () => {
+      throw new EngineError("BUSY", `"${path.basename(file)}" 파일을 읽지 못해 압축 파일을 그대로 두었습니다. 다른 프로그램에서 쓰고 있는지 확인해 주세요.`)
+    })
     taken.push(same.find((n) => n === name) ?? same[0])
     exact &&= same.includes(name)
   }
@@ -584,6 +588,7 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
   const present = async (file) => {
     const { name, base } = path.parse(file)
     const [whole, parts] = [base.toLowerCase(), `${sfx ? `${name}.7z` : base}.`.toLowerCase()]
+    if (fs.existsSync(file)) return true
     const names = await fsp.readdir(dir).catch(() => [])
     return names.some((n) => n.toLowerCase() === whole || (n.toLowerCase().startsWith(parts) && /^\d{3,}$/.test(n.slice(parts.length))))
   }
@@ -631,7 +636,8 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
   }
   // Written under a name that nobody else uses, so that clearing up can never meet a file of someone else.
   const draft = `.dotori-${crypto.randomBytes(6).toString("hex")}`
-  const mine = async () => (await fsp.readdir(dir).catch(() => [])).filter((n) => n.startsWith(draft)).sort()
+  // Only parts have to be looked for. Some folders cannot be listed.
+  const mine = async () => (volume ? (await fsp.readdir(dir)).filter((n) => n.startsWith(draft)).sort() : [`${draft}${ext}`])
   const named = []
   try {
     const target = path.join(dir, `${draft}${ext}`)
@@ -647,11 +653,15 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
     archive = await free()
     for (const n of await mine()) {
       const to = path.join(dir, path.parse(archive).name + n.slice(draft.length))
-      await patiently(() => fsp.rename(path.join(dir, n), to))
+      await patiently(() => fsp.rename(path.join(dir, n), to)).catch((e) => {
+        // Complete, only the name could not be given. That is no reason to throw the work away.
+        throw named.length ? e : new EngineError("LEFT", `압축은 끝났지만 이름을 붙이지 못했습니다. 같은 폴더의 "${n}" 파일이 만들어진 압축 파일입니다.`)
+      })
       named.push(to)
     }
   } catch (e) {
-    for (const file of [...named, ...(await mine()).map((n) => path.join(dir, n))]) await patiently(() => fsp.unlink(file)).catch(() => {})
+    if (e.code === "LEFT") throw e
+    for (const file of [...named, ...(await mine().catch(() => [])).map((n) => path.join(dir, n))]) await patiently(() => fsp.unlink(file)).catch(() => {})
     throw e
   }
   if (partly) throw partly

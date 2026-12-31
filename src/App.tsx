@@ -481,23 +481,28 @@ export default function App() {
         failed.push(`${baseName(file)}: ${messageOf(e)}`)
       }
     }
-    if (failed.length) throw new ApiError("SOME", `${files.length}개 중 ${failed.length}개에 문제가 있습니다. ${failed[0]}`)
+    if (failed.length) throw new ApiError(made ? "PARTLY" : "FAILED", `${files.length}개 중 ${failed.length}개에 문제가 있습니다. ${failed[0]}`)
     return made
   }
 
   const doCompress = async (m: Extract<Modal, { type: "compress" }>, c: CompressChoice, { each, remember }: CompressExtra) => {
+    const keepPassword = async () => {
+      if (remember && c.password) await call("addPassword", { name: each ? `${baseName(each.dest)} 압축 파일` : baseName(c.archive), password: c.password }).catch(() => toast.error("암호를 저장하지 못했습니다."))
+    }
     try {
       const last = each
         ? await compressEach(m.files, c, each)
         : await work(`${baseName(c.archive)} 만드는 중`, (id) => call("add", { ...c, files: m.files, create: true }, id))
       setModal(null)
-      if (remember && c.password) await call("addPassword", { name: each ? `${baseName(each.dest)} 압축 파일` : baseName(c.archive), password: c.password }).catch(() => toast.error("암호를 저장하지 못했습니다."))
+      await keepPassword()
       toast.success(each ? `압축 파일 ${m.files.length}개를 만들었습니다.` : "압축했습니다.", { description: each ? each.dest : baseName(last), action: { label: "위치 열기", onClick: () => void call("reveal", { file: last }) } })
       if (!inArchive) await refresh()
     } catch (e) {
       if (e instanceof ApiError && e.code === "EXISTS") setModal({ ...m, error: e.message })
       else {
         setModal(null)
+        // There are archives with this password all the same.
+        if (e instanceof ApiError && ["PARTLY", "LEFT"].includes(e.code)) await keepPassword()
         report(e)
         // Part of the work may be done.
         if (!inArchive) await refresh()
