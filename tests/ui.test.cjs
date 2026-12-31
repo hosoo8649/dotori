@@ -445,6 +445,8 @@ test("ALZip files: opened, unpacked with a password, and extracted from the Expl
   assert.equal(found.length, wanted.length)
   await start("menu-profile", "--extract-folder", at("알집", "deflate5.egg"))
   for (const n of await names("deflate5.egg")) assert.ok(fs.existsSync(at("알집", "deflate5", n)), n)
+  // Left over, it would pass for the message of the next test.
+  await page.locator("[data-sonner-toast]").filter({ hasText: "압축을 풀었습니다" }).waitFor({ state: "detached" })
 })
 
 test("search in an archive reaches the folders below", async () => {
