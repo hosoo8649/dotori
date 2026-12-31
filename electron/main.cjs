@@ -42,7 +42,7 @@ let win
 let tempRoot
 const jobs = new Map()
 // Jobs that write something, so closing the window in the middle of one is asked about first.
-const WRITING = new Set(["extract", "add", "remove", "repair", "transfer", "answerChange"])
+const WRITING = new Set(["extract", "add", "remove", "rename", "repair", "transfer", "answerChange"])
 const isBusy = () => [...jobs.values()].some((j) => WRITING.has(j.name))
 let leaving = false
 
@@ -64,15 +64,21 @@ let quiet = first.action === "here" || first.action === "folder"
 const tasks = []
 let pageReady = false
 let taskTimer
-// All selected parts of a split archive arrive here, but they are one archive and it is unpacked once.
+// All selected parts of a split archive arrive here one by one, but they are one archive and it is unpacked once.
+// The same part a second time is a new command.
 const lately = new Map()
-function isNews(file) {
-  const before = lately.get(file) ?? -Infinity
-  lately.set(file, Date.now())
-  return !engine.isPart(file) || Date.now() - before > 10000
+function isNews(action, file) {
+  const key = `${action} ${engine.firstPart(file)}`
+  const group = lately.get(key)
+  if (engine.isPart(file) && group && !group.parts.has(file) && Date.now() - group.since < 10000) {
+    group.parts.add(file)
+    return false
+  }
+  lately.set(key, { since: Date.now(), parts: new Set([file]) })
+  return true
 }
 function collect(action, files) {
-  if (action !== "pack") files = files.map(engine.firstPart).filter(isNews)
+  if (action !== "pack") files = files.filter((file) => isNews(action, file)).map(engine.firstPart)
   if (!files.length) return
   if (tasks.at(-1)?.action === action) tasks.at(-1).files.push(...files)
   else tasks.push({ action, files })

@@ -227,3 +227,13 @@ test("without the list at the end it is said that more may be missing", async ()
   const { saved, lost, complete } = await engine.repair({ archive: at("fifty2.zip") })
   assert.deepEqual([saved, lost.length, complete], [49, 1, true])
 })
+
+test("a damaged size without the list at the end costs only that file", async () => {
+  const zip = oldZip(Array.from({ length: 50 }, (_, i) => [`${i}.txt`, `파일 ${i}`]))
+  const list = zip.indexOf("PK\x01\x02")
+  const second = zip.indexOf("PK\x03\x04", 10)
+  zip[second + 21] ^= 0x40
+  fs.writeFileSync(at("size.zip"), zip.subarray(0, list))
+  const { saved, lost, complete } = await engine.repair({ archive: at("size.zip") })
+  assert.deepEqual([saved, lost, complete], [49, ["1.txt"], false])
+})

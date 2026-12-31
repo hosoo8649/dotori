@@ -207,6 +207,17 @@ test("Explorer menu: the parts of a split archive are unpacked once", async () =
   assert.deepEqual(fs.readdirSync(at("나눔", "묶음")).sort(), ["메모.txt", "큰.bin"].sort())
 })
 
+test("Explorer menu: the same command again is done again, also for a split archive", async () => {
+  const folders = () => fs.readdirSync(at("나눔")).filter((n) => !n.includes(".7z")).length
+  const before = folders()
+  for (const more of [1, 2]) {
+    await start("profile", "--extract-folder", at("나눔", "묶음.7z.001"))
+    for (let i = 0; i < 100 && folders() < before + more; i++) await page.waitForTimeout(50)
+    assert.equal(folders(), before + more)
+    await dialog().waitFor({ state: "hidden" })
+  }
+})
+
 test("Explorer menu: a second command during a long one is done too, and then the app goes", async () => {
   for (const n of ["하나", "둘"]) await engine.add({ archive: at("차례", `${n}.zip`), files: [put(at(`${n}.bin`), crypto.randomBytes(150e6)), at("메모.txt")], format: "zip", level: 1 })
   const first = start("menu", "--patience=1", "--extract-folder", at("차례", "하나.zip"))

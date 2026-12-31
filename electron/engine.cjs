@@ -295,30 +295,44 @@ const isInside = (parent, child) => {
   return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
 }
 
-// A folder for half-finished work, right where the result will be. It goes away whatever happens, so a cancelled job
-// leaves nothing behind.
+const PATIENT = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
+
+// A folder for files on their way, right where they will go. It is removed whatever happens, so nothing that exists only
+// once may be put into it.
 async function withStage(dir, fn) {
-  const stage = await fsp.mkdtemp(path.join(dir, ".dotori-")).catch((e) => {
+  // Unlike the rest of Node, mkdtemp does not take long paths as they are.
+  const made = await fsp.mkdtemp(path.toNamespacedPath(path.join(dir, ".dotori-"))).catch((e) => {
     throw ["EPERM", "EACCES", "EROFS"].includes(e.code) ? new EngineError("ACCESS", "이 위치에 파일을 만들 권한이 없습니다. 다른 폴더에서 다시 해 주세요.") : e
   })
+  const stage = path.join(dir, path.basename(made))
   try {
     return await fn(stage)
   } finally {
-    await fsp.rm(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+    await fsp.rm(stage, PATIENT)
   }
 }
 
-// Changes an archive. The engine writes a new one into the stage and then puts it in the place of the old one.
-const change = (archive, fn) =>
-  withStage(path.dirname(archive), async (stage) => {
-    try {
-      return await fn(`-w${stage}`)
-    } finally {
-      // Stopped right between removing the old one and moving in the new one, which is complete by then.
-      const [copy] = fs.existsSync(archive) ? [] : await fsp.readdir(stage)
-      if (copy) await fsp.rename(path.join(stage, copy), archive)
+// Changes an archive. The engine writes the new one next to it as name.zip.tmp, then removes the old one and gives the new
+// one its name. When that is stopped, an unfinished new one is cleared away, but never the only one there is.
+async function change(archive, fn) {
+  const { dir, base } = path.parse(archive)
+  const drafts = async () => (await fsp.readdir(dir).catch(() => [])).filter((n) => n.toLowerCase().startsWith(`${base}.tmp`.toLowerCase()))
+  const others = new Set(await drafts())
+  try {
+    return await fn()
+  } catch (e) {
+    for (const name of await drafts()) {
+      if (others.has(name)) continue
+      const draft = path.join(dir, name)
+      if (fs.existsSync(archive)) await fsp.rm(draft, PATIENT).catch(() => {})
+      else
+        await fsp.rename(draft, archive).catch(() => {
+          throw new EngineError("LEFT", `압축 파일의 이름을 되돌리지 못했습니다. 같은 폴더의 "${name}" 파일이 그 압축 파일이니, 이름을 "${base}"(으)로 바꿔 주세요.`)
+        })
     }
-  })
+    throw e
+  }
+}
 
 async function freeName(target) {
   const { dir, name, ext } = path.parse(target)
@@ -332,24 +346,28 @@ async function freeName(target) {
 const joined = (name) => name.normalize("NFC")
 
 // Copies or moves src to dst, merging folders and applying the overwrite rule to files.
-// written holds what this job has put there itself. The rule is not meant for those, so none of them is lost.
-async function transferInto(src, dst, { overwrite, move, signal, join = false, written = new Set() }) {
+// The rule is about files that both sides have. It is not meant for what this job has put there itself (written), nor for
+// files whose name was only made up on the way (madeUp). Those get a free name, so none of them is lost or takes the place
+// of something else.
+async function transferInto(src, dst, { overwrite, move, signal, join = false, written = new Set(), madeUp = () => false }) {
   if (signal?.aborted) throw new EngineError("CANCELLED", "작업을 취소했습니다.")
   const srcStat = await fsp.lstat(src)
   const dstStat = await fsp.lstat(dst).catch(() => null)
   if (srcStat.isDirectory()) {
     if (dstStat && !dstStat.isDirectory()) throw new EngineError("CONFLICT", `같은 이름의 파일이 있습니다: ${path.basename(dst)}`)
     await fsp.mkdir(dst, { recursive: true })
-    for (const name of await fsp.readdir(src)) await transferInto(path.join(src, name), path.join(dst, join ? joined(name) : name), { overwrite, move, signal, join, written })
+    for (const name of await fsp.readdir(src)) await transferInto(path.join(src, name), path.join(dst, join ? joined(name) : name), { overwrite, move, signal, join, written, madeUp })
     // Skipped files stay in the source, so only an empty folder is removed.
     if (move) await fsp.rmdir(src).catch(() => {})
     return
   }
   if (dstStat) {
-    const own = written.has(dst.toLowerCase())
+    const own = written.has(dst.toLowerCase()) || madeUp(src)
     if (overwrite === "skip" && !own) return
     if (overwrite === "rename" || own) dst = await freeName(dst)
     else if (dstStat.isDirectory()) throw new EngineError("CONFLICT", `같은 이름의 폴더가 있습니다: ${path.basename(dst)}`)
+    // Windows does not replace a file that is marked as read-only.
+    else if (!(dstStat.mode & 0o200)) await fsp.chmod(dst, 0o666)
   }
   written.add(dst.toLowerCase())
   if (move) {
@@ -372,18 +390,22 @@ const steps = (p) => p.split("\\").filter((name) => name && name !== "." && name
 // Smart extraction: a single top-level item goes straight to dest, anything else gets its own folder.
 const needsFolder = (entries) => new Set(entries.map((e) => steps(e.path)[0]).filter(Boolean)).size > 1
 
-// Files that Windows would take for the same one. exact: one name is there several times. alike: names differ a little.
+// Files that Windows would take for the same one. exact: one name is there several times. alike: the names that differ from
+// another one only a little, for example in upper and lower case.
+const diskKey = (p) => joined(steps(p).join("\\")).toLowerCase().replace(/[<>:"|?*]/g, "_")
 function findDoubles(entries) {
-  const seen = new Map()
-  const found = { exact: false, alike: false }
+  const names = new Map()
+  let exact = false
   for (const e of entries) {
     if (e.folder) continue
-    const key = joined(e.path).toLowerCase().replace(/[<>:"|?*]/g, "_")
-    const other = seen.get(key)
-    if (other === undefined) seen.set(key, e.path)
-    else found[other === e.path ? "exact" : "alike"] = true
+    const key = diskKey(e.path)
+    const known = names.get(key)
+    if (known === undefined) names.set(key, e.path)
+    else if (known === e.path || known.has?.(e.path)) exact = true
+    else names.set(key, new Set(typeof known === "string" ? [known, e.path] : [...known, e.path]))
   }
-  return found
+  const alike = [...names.values()].filter((n) => typeof n !== "string").flatMap((n) => [...n])
+  return { exact, alike, has: (p) => names.has(diskKey(p)) }
 }
 
 // Where the folder being viewed ended up. The way down is followed on disk, because the engine changes names that Windows
@@ -419,22 +441,32 @@ async function extract({ archive, items = [], base = "", dest, overwrite = "rena
   if (!info.alzip) await checkPassword(info, archive, password, ctx)
   if (!items.length && (own || (smart && needsFolder(entries)))) dest = await ownFolder(archive, dest, overwrite)
   await fsp.mkdir(dest, { recursive: true })
-  const unpack = (target, list, flag) =>
-    run(["x", archive, `-o${target}`, "-y", flag, "-spd", EXACT, ...nameArgs(archive), ...(keepOrigin ? ["-snz"] : []), ...(list ? [list] : [])], { password, ...ctx })
+  const unpack = (target, flag, ...lists) =>
+    run(["x", archive, `-o${target}`, "-y", flag, "-spd", EXACT, ...nameArgs(archive), ...(keepOrigin ? ["-snz"] : []), ...lists], { password, ...ctx })
   const origin = info.alzip && keepOrigin ? await originOf(archive) : null
   const unpackAlzip = (target) => alzipJob("extract", { file: archive, type: info.type, items, dest: target, password, origin }, ctx)
-  const unpackItems = (target, flag) => (info.alzip ? unpackAlzip(target) : items.length ? withListFile(items, (list) => unpack(target, list, flag)) : unpack(target, null, flag))
+  const unpackItems = (target, flag, ...lists) => (items.length ? withListFile(items, (list) => unpack(target, flag, list, ...lists)) : unpack(target, flag, ...lists))
   const join = entries.some((e) => e.path !== joined(e.path))
   // With "rename" the engine keeps them all by itself.
-  const doubles = overwrite === "rename" && info.type !== "tar" ? {} : findDoubles(entries)
-  // A TAR is updated by adding the newer file at its end, so there the last one counts. Elsewhere all of them are kept.
-  const newest = info.type === "tar" && doubles.exact && !doubles.alike
-  if (!base && !join && !info.alzip && !newest && (overwrite === "rename" || (!doubles.exact && !doubles.alike))) await unpackItems(dest, OVERWRITE_FLAGS[overwrite])
+  const tar = info.type === "tar"
+  const doubles = info.alzip || (overwrite === "rename" && !tar) ? { alike: [] } : findDoubles(entries)
+  const mixed = overwrite !== "rename" && (doubles.exact || doubles.alike.length > 0)
+  if (!base && !join && !info.alzip && !mixed && !(tar && doubles.exact)) await unpackItems(dest, OVERWRITE_FLAGS[overwrite])
   else
     await withStage(dest, async (stage) => {
-      await unpackItems(stage, newest ? OVERWRITE_FLAGS.overwrite : OVERWRITE_FLAGS.rename)
+      if (info.alzip) await unpackAlzip(stage)
+      else if (tar && doubles.exact) {
+        // A TAR is updated by adding the newer file at its end, so the last one of the same name counts.
+        const alike = doubles.alike.filter((p) => !items.length || items.some((i) => p === i || p.startsWith(`${i}\\`)))
+        if (!alike.length) await unpackItems(stage, OVERWRITE_FLAGS.overwrite)
+        else
+          await withListFile(alike, async (list) => {
+            await unpackItems(stage, OVERWRITE_FLAGS.overwrite, `-x${list}`)
+            await unpack(stage, OVERWRITE_FLAGS.rename, list)
+          })
+      } else await unpackItems(stage, OVERWRITE_FLAGS.rename)
       const root = await followDown(stage, base)
-      const rule = { overwrite, move: true, signal: ctx.signal, join, written: new Set() }
+      const rule = { overwrite, move: true, signal: ctx.signal, join, written: new Set(), madeUp: (file) => mixed && !doubles.has(path.relative(stage, file)) }
       for (const name of await fsp.readdir(root)) await transferInto(path.join(root, name), path.join(dest, join ? joined(name) : name), rule)
     })
   return dest
@@ -495,10 +527,18 @@ async function takenNames({ archive, files, password, cwd = "" }) {
 // Files with the same name in an existing archive are only replaced with replace.
 async function add({ archive, files, format, level = 5, password, encryptNames = false, volume, sfx = false, create = false, unique = false, replace = false, cwd }, ctx = {}) {
   const { dir, name, ext } = path.parse(archive)
-  // A self-extracting archive in parts is made of name.exe, name.7z.001 and so on.
-  const isTaken = (file) => [file, `${file}.001`, ...(sfx ? [file.replace(/\.exe$/i, ".7z.001")] : [])].some((f) => fs.existsSync(f))
-  for (let n = 1; unique && isTaken(archive); n++) archive = path.join(dir, `${name}_${n}${ext}`)
-  if (create && isTaken(archive)) throw new EngineError("EXISTS", "같은 이름의 압축 파일이 이미 있습니다.")
+  // Every file that belongs to a new archive of this name. In parts it is name.zip.001 and so on, and a self-extracting one
+  // is name.exe with name.7z.001 and so on.
+  const present = async (file, unfinished = false) => {
+    const { name, base } = path.parse(file)
+    const [whole, parts] = [base.toLowerCase(), `${sfx ? `${name}.7z` : base}.`.toLowerCase()]
+    const names = await fsp.readdir(dir).catch(() => [])
+    const belongs = (n) => n === whole || (n.startsWith(parts) && /^\d{3,}$/.test(n.slice(parts.length)))
+    // The engine calls a file name.tmp until it is complete.
+    return names.filter((n) => belongs(unfinished ? n.toLowerCase().replace(/\.tmp$/, "") : n.toLowerCase())).map((n) => path.join(dir, n))
+  }
+  for (let n = 1; unique && (await present(archive)).length; n++) archive = path.join(dir, `${name}_${n}${ext}`)
+  if (create && (await present(archive)).length) throw new EngineError("EXISTS", "같은 이름의 압축 파일이 이미 있습니다.")
   if (!files?.length) throw new EngineError("BAD_REQUEST", "추가할 파일이 없습니다.")
   const info = await engineInfo()
   const spec = info?.formats.find((f) => f.name === format && f.create)
@@ -521,27 +561,25 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
   if (!create && fs.existsSync(archive)) {
     const { taken, exact } = await takenNames({ archive, files, password, cwd })
     if (taken.length && !replace) throw new EngineError("TAKEN", taken.length > 1 ? `"${taken[0]}" 외 ${taken.length - 1}개` : `"${taken[0]}"`)
-    await change(archive, (stage) => pack(archive, format, files, stage, ...(exact ? [EXACT] : [])))
+    await change(archive, () => pack(archive, format, files, ...(exact ? [EXACT] : [])))
     return archive
   }
-  await fsp.mkdir(dir, { recursive: true })
-  return withStage(dir, async (stage) => {
-    const target = path.join(stage, path.basename(archive))
+  const others = await present(archive, true)
+  try {
     // gzip, xz and similar hold one file, so several files or a folder are packed into a tar first.
-    if (!spec.single || (files.length === 1 && (await fsp.stat(files[0])).isFile())) await pack(target, format, files)
-    else {
-      const inner = path.join(stage, "tar")
-      await fsp.mkdir(inner)
-      const tar = path.join(inner, `${archiveStem(archive)}.tar`)
-      await pack(tar, "tar", files)
-      await pack(target, format, [tar])
-      await fsp.rm(inner, { recursive: true })
-    }
-    const made = await fsp.readdir(stage)
-    if (made.some((n) => fs.existsSync(path.join(dir, n)))) throw new EngineError("EXISTS", "같은 이름의 압축 파일이 이미 있습니다.")
-    for (const n of made) await fsp.rename(path.join(stage, n), path.join(dir, n))
-    return made.includes(path.basename(archive)) ? archive : path.join(dir, made.sort()[0])
-  })
+    if (!spec.single || (files.length === 1 && (await fsp.stat(files[0])).isFile())) await pack(archive, format, files)
+    else
+      await withStage(os.tmpdir(), async (stage) => {
+        const tar = path.join(stage, `${archiveStem(archive)}.tar`)
+        await pack(tar, "tar", files)
+        await pack(archive, format, [tar])
+      })
+  } catch (e) {
+    // Only what this job has begun to write.
+    for (const file of await present(archive, true)) if (!others.includes(file)) await fsp.rm(file, PATIENT).catch(() => {})
+    throw e
+  }
+  return fs.existsSync(archive) ? archive : `${archive}.001`
 }
 
 // Puts a changed copy of one file back in its place in the archive.
@@ -591,7 +629,7 @@ async function rename({ archive, item, name, password }, ctx = {}) {
   if (archive) {
     const { entries } = await openArchive(archive, password)
     if (entries.some((e) => e.path.toLowerCase() === target.toLowerCase() && e.path !== item)) throw new EngineError("CONFLICT", "같은 이름이 이미 있습니다.")
-    await change(archive, (stage) => run(["rn", "-spd", EXACT, stage, "--", archive, item, target], { password, ...ctx }))
+    await change(archive, () => run(["rn", "-spd", EXACT, "--", archive, item, target], { password, ...ctx }))
   } else {
     if (fs.existsSync(target) && target.toLowerCase() !== item.toLowerCase()) throw new EngineError("CONFLICT", "같은 이름이 이미 있습니다.")
     await fsp.rename(item, target)
@@ -607,7 +645,7 @@ async function makeFolder({ dir, name }) {
 
 async function remove({ archive, items, password }, ctx = {}) {
   if (!items?.length) throw new EngineError("BAD_REQUEST", "삭제할 항목이 없습니다.")
-  await withListFile(items, (list) => change(archive, (stage) => run(["d", archive, "-spd", "-y", EXACT, stage, list], { password, ...ctx })))
+  await withListFile(items, (list) => change(archive, () => run(["d", archive, "-spd", "-y", EXACT, list], { password, ...ctx })))
 }
 
 async function test({ archive, password }, ctx = {}) {

@@ -250,7 +250,7 @@ async function collect(src, onProgress, central) {
     if (sizes?.cut) sizes = null
     const reach = sizes ? record.start + sizes.csize : record.sized ? record.start + record.csize : cut ? Infinity : 0
     // The list lies within this file and does not name it, so it belongs to a ZIP inside this one.
-    if (!central.own && !mine && central.start > at && central.start < reach) return collect(src, onProgress, NO_LIST)
+    if (!central.own && !mine && listed?.crc !== record.crc && central.start > at && central.start < reach) return collect(src, onProgress, NO_LIST)
     if (sizes) {
       // The same name with other contents is an older copy, or a file of a ZIP inside this one.
       if (listed && listed.offset !== at && listed.crc !== sizes.crc) listed = undefined
@@ -261,7 +261,9 @@ async function collect(src, onProgress, central) {
     }
     bad.set(key(record), record)
     // The ZIP was cut off within this file. What still looks like a file after this point is only part of its contents.
-    if (!central.list.length && reach > src.size) break
+    // A file that is not packed has its size stored twice, which tells this apart from a damaged size.
+    const plain = record.sized && record.method === 0 && !(record.flags & LOCKED) && record.csize === record.usize
+    if (!central.list.length && reach > src.size && (cut || plain)) break
     // Jumps over the broken file when its end is clear, so that a ZIP inside it is not taken for part of this one.
     const end = record.start + (listed?.csize ?? record.csize)
     if (end > record.start && end < src.size && (await src.read(end, 2)).toString() === "PK") at = await next(end)

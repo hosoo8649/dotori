@@ -523,7 +523,7 @@ export default function App() {
     setModal(null)
     try {
       if (!row) await call("makeFolder", { dir: here, name })
-      else if (place.kind === "archive") await unlock(place.file, (password) => call("rename", { archive: place.file, item: row.path, name, password }))
+      else if (place.kind === "archive") await unlock(place.file, (password) => work("이름 바꾸는 중", (id) => call("rename", { archive: place.file, item: row.path, name, password }, id)))
       else await call("rename", { item: row.path, name })
     } catch (e) {
       report(e)
