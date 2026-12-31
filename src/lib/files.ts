@@ -22,7 +22,7 @@ export type Place = { kind: "disk"; dir: string } | { kind: "archive"; file: str
 export type SortKey = "name" | "size" | "packed" | "modified" | "method"
 export type Sort = { key: SortKey; desc: boolean }
 
-const ARCHIVE = /\.(zip|zipx|7z|rar|tar|gz|tgz|bz2|tbz2?|xz|txz|zst|tzst|br|lz4|lz5|liz|lz|cab|wim|esd|arj|lzh|lha|z|cpio|rpm|deb|iso|img|vhdx?|vmdk|001)$/i
+const ARCHIVE = /\.(zip|zipx|7z|rar|tar|gz|tgz|bz2|tbz2?|xz|txz|zst|tzst|br|lz4|lz5|liz|lz|cab|wim|esd|arj|lzh|lha|z|cpio|rpm|deb|iso|img|vhdx?|vmdk|alz|egg|001)$/i
 export const isArchive = (name: string) => ARCHIVE.test(name)
 export const isZip = (name: string) => /\.zipx?$/i.test(name)
 const PREVIEW = /\.(png|jpe?g|gif|webp|bmp|svg|ico|avif|txt|md|csv|tsv|log|ini|cfg|conf|json|xml|ya?ml|toml|html?|css|js|jsx|ts|tsx|py|java|c|h|cpp|cs|go|rs|sh|sql|srt|smi)$/i

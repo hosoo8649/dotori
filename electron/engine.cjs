@@ -4,6 +4,7 @@ const fs = require("node:fs")
 const fsp = require("node:fs/promises")
 const os = require("node:os")
 const path = require("node:path")
+const alzip = require("./alzip.cjs")
 const rebuildZip = require("./repair.cjs")
 
 const MAX_LEVEL = 9
@@ -201,6 +202,11 @@ function setCodepage({ file, codepage }) {
 }
 const nameArgs = (archive) => (codepages.has(archive) ? [`-mcp=${codepages.get(archive)}`] : [])
 
+const alzipJob = (command, job, ctx) =>
+  alzip.run(command, job, ctx).catch((e) => {
+    throw new EngineError(e.code, e.message)
+  })
+
 let lastListing = null
 // Opening, extracting and renaming all need the listing, so the last one is kept until the file changes.
 async function openArchive(file, password) {
@@ -212,6 +218,11 @@ async function openArchive(file, password) {
   // A listing that needed a password is only given back for that same password.
   if (lastListing?.key === key && (lastListing.password === undefined || lastListing.password === password)) return lastListing.result
   const read = async () => {
+    const alz = await alzip.typeOf(file)
+    if (alz) {
+      const list = await alzipJob("list", { file, type: alz })
+      return { ...list, path: file, type: alz, alzip: true, comment: null, codepage: null, writable: false, encrypted: list.entries.some((e) => e.encrypted), parts: list.volumes > 1 }
+    }
     const info = parseListing(await run(["l", "-slt", ...nameArgs(file), "--", file], { password }), file)
     // Writing would mix two ways of storing names in one file.
     return { ...info, codepage, writable: info.writable && !codepage }
@@ -235,9 +246,11 @@ async function partsOf(file) {
   const numbered = [
     [/\.\d{3}$/, /^\.\d{3}$/],
     [/\.part\d+\.rar$/i, /^\.part\d+\.rar$/i],
+    [/\.vol\d+\.egg$/i, /^\.vol\d+\.egg$/i],
   ]
   // These names do not tell whether there are more parts, only the archive does.
   const plain = [
+    [/\.alz$/i, /^\.(alz|[a-z]\d\d)$/i],
     [/\.zip$/i, /^\.(zip|z\d\d)$/i],
     [/\.rar$/i, /^\.(rar|r\d\d)$/i],
   ]
@@ -319,14 +332,16 @@ async function extract({ archive, items = [], base = "", dest, overwrite = "rena
   if (!flag) throw new EngineError("BAD_REQUEST", "알 수 없는 덮어쓰기 방식입니다.")
   const info = await openArchive(archive, password)
   const { entries } = info
-  await checkPassword(info, archive, password, ctx)
+  if (!info.alzip) await checkPassword(info, archive, password, ctx)
   if (!items.length && (own || (smart && needsFolder(entries)))) dest = await ownFolder(archive, dest, overwrite)
   await fsp.mkdir(dest, { recursive: true })
   const unpack = (target, list) =>
     run(["x", archive, `-o${target}`, "-y", flag, "-spd", ...nameArgs(archive), ...(keepOrigin ? ["-snz"] : []), ...(list ? [list] : [])], { password, ...ctx })
-  const unpackItems = (target) => (items.length ? withListFile(items, (list) => unpack(target, list)) : unpack(target))
+  const origin = info.alzip && keepOrigin ? await originOf(archive) : null
+  const unpackAlzip = (target) => alzipJob("extract", { file: archive, type: info.type, items, dest: target, password, origin }, ctx)
+  const unpackItems = (target) => (info.alzip ? unpackAlzip(target) : items.length ? withListFile(items, (list) => unpack(target, list)) : unpack(target))
   const join = entries.some((e) => e.path !== joined(e.path))
-  if (!base && !join) await unpackItems(dest)
+  if (!base && !join && !info.alzip) await unpackItems(dest)
   else {
     const staging = await fsp.mkdtemp(path.join(dest, ".dotori-"))
     try {
@@ -342,6 +357,8 @@ async function extract({ archive, items = [], base = "", dest, overwrite = "rena
 
 // The bytes of one file, without writing it to disk.
 async function readItem({ archive, item, password, limit }, ctx = {}) {
+  const alz = await alzip.typeOf(archive)
+  if (alz) return Buffer.from(await alzipJob("read", { file: archive, type: alz, item, password, limit }, ctx))
   return withListFile([item], (list) => run(["x", archive, "-so", "-y", "-spd", ...nameArgs(archive), list], { password, raw: true, limit, signal: ctx.signal }))
 }
 
@@ -474,11 +491,15 @@ async function remove({ archive, items, password }, ctx = {}) {
 }
 
 async function test({ archive, password }, ctx = {}) {
+  const alz = await alzip.typeOf(archive)
+  if (alz) return void (await alzipJob("test", { file: archive, type: alz, password }, ctx))
   await run(["t", archive, "-y"], { password, ...ctx })
 }
 
 // The first of these passwords that opens the archive, or null.
 async function matchPassword({ archive, passwords }, ctx = {}) {
+  const alz = await alzip.typeOf(archive)
+  if (alz) return alzipJob("match", { file: archive, type: alz, passwords }, ctx)
   for (const password of passwords) {
     try {
       await checkPassword(await openArchive(archive, password), archive, password, ctx)
