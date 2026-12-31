@@ -12,7 +12,7 @@ const TITLE_BAR = 44
 // Mica needs Windows 11 22H2.
 const MICA = process.platform === "win32" && Number(os.release().split(".")[2]) >= 22621
 // Opening these straight from an archive would run them, so they have to be extracted first.
-const RUNNABLE = /\.(exe|com|scr|pif|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|msi|msp|msix|appx|appinstaller|lnk|url|reg|cpl|dll|jar|chm|iso|img|vhd|vhdx)$/i
+const RUNNABLE = /\.(exe|com|scr|pif|bat|cmd|ps1|psm1|ps1xml|vb|vbs|vbe|js|jse|ws|wsf|wsc|wsh|sct|hta|msc|msi|msp|mst|msu|msix|msixbundle|appx|appxbundle|appinstaller|application|appref-ms|gadget|lnk|url|website|library-ms|search-ms|searchconnector-ms|settingcontent-ms|diagcab|diagpkg|theme|themepack|deskthemepack|rdp|reg|inf|cpl|dll|xll|jar|jnlp|py|pyw|pyz|chm|hlp|iso|img|vhd|vhdx)$/i
 const ARCHIVE = /\.(zip|zipx|7z|rar|tar|gz|tgz|bz2|tbz2?|xz|txz|zst|tzst|br|lz4|lz5|liz|lz|cab|wim|esd|arj|lzh|lha|z|cpio|rpm|deb|alz|egg|001)$/i
 
 const IMAGES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", svg: "image/svg+xml", ico: "image/x-icon", avif: "image/avif" }
@@ -41,6 +41,10 @@ const passwords = passwordStore(path.join(app.getPath("userData"), "passwords.da
 let win
 let tempRoot
 const jobs = new Map()
+// Jobs that write something, so closing the window in the middle of one is asked about first.
+const WRITING = new Set(["extract", "add", "remove", "repair", "transfer", "answerChange"])
+const isBusy = () => [...jobs.values()].some((j) => WRITING.has(j.name))
+let leaving = false
 
 // Files the user opened from the archive, with what they looked like then.
 const opened = new Map()
@@ -60,7 +64,15 @@ let quiet = first.action === "here" || first.action === "folder"
 const tasks = []
 let pageReady = false
 let taskTimer
+// All selected parts of a split archive arrive here, but they are one archive and it is unpacked once.
+const lately = new Map()
+function isNews(file) {
+  const before = lately.get(file) ?? -Infinity
+  lately.set(file, Date.now())
+  return !engine.isPart(file) || Date.now() - before > 10000
+}
 function collect(action, files) {
+  if (action !== "pack") files = files.map(engine.firstPart).filter(isNews)
   if (!files.length) return
   if (tasks.at(-1)?.action === action) tasks.at(-1).files.push(...files)
   else tasks.push({ action, files })
@@ -126,8 +138,8 @@ async function extractEarly() {
   }
   // Quitting before Electron has finished starting would leave the process hanging.
   await app.whenReady()
-  if (tasks.length) return extractEarly()
   if (windowWanted) return
+  if (tasks.length) return extractEarly()
   app.releaseSingleInstanceLock()
   app.quit()
 }
@@ -189,6 +201,11 @@ function createWindow() {
     else showWindow()
   })
   win.on("close", (e) => {
+    if (isBusy()) {
+      e.preventDefault()
+      askToStop()
+      return
+    }
     // The opened copies are deleted with the app, so changes in them are asked about first.
     if ([...opened.values()].some(isChanged)) {
       e.preventDefault()
@@ -216,6 +233,32 @@ function createWindow() {
   win.loadFile(PAGE)
 }
 
+let stopAsked = false
+async function askToStop() {
+  if (stopAsked) return
+  stopAsked = true
+  const { response } = await dialog.showMessageBox(win, {
+    type: "warning",
+    title: "도토리",
+    message: "아직 작업이 끝나지 않았습니다.",
+    detail: "지금 닫으면 하던 작업을 그만둡니다.",
+    buttons: ["계속하기", "그만두고 닫기"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  })
+  stopAsked = false
+  if (response !== 1) return
+  // The window goes when the jobs have cleaned up after themselves.
+  leaving = true
+  for (const j of jobs.values()) j.controller.abort()
+  if (!isBusy()) leave()
+}
+function leave() {
+  leaving = false
+  if (!win.isDestroyed()) win.close()
+}
+
 const lookOf = (file) => {
   const s = fs.statSync(file, { throwIfNoEntry: false })
   return s ? `${s.mtimeMs}|${s.size}` : null
@@ -229,7 +272,7 @@ function askAboutChanges() {
   for (const [, o] of news) o.asking = true
   if (news.length) {
     showWindow()
-    win.webContents.send("edited", news.map(([id, o]) => ({ id, name: path.basename(o.file), archive: o.archive })))
+    win.webContents.send("edited", news.map(([id, o]) => ({ id, name: path.basename(o.file), archive: o.archive, elsewhere: o.elsewhere })))
   }
 }
 async function answerChange({ id, save }, ctx) {
@@ -237,13 +280,22 @@ async function answerChange({ id, save }, ctx) {
   if (!o) return
   const look = lookOf(o.file)
   try {
-    if (save) await engine.replaceItem(o, ctx)
+    if (save && o.elsewhere) {
+      const dir = isTemp(o.archive) ? app.getPath("desktop") : path.dirname(o.archive)
+      const { filePath } = await dialog.showSaveDialog(win, { defaultPath: path.join(dir, path.basename(o.file)) })
+      if (!filePath) throw new engine.EngineError("CANCELLED", "저장하지 않았습니다.")
+      await fsp.copyFile(o.file, filePath)
+    } else if (save) await engine.replaceItem(o, ctx)
     o.look = look
   } catch (e) {
     closing = false
+    // The archive may be gone or locked for good. The changes can still be saved somewhere else then.
+    if (!["BUSY", "CANCELLED"].includes(e.code)) o.elsewhere = true
     throw e
   } finally {
     o.asking = false
+    // Not saved after all, so the question stays.
+    if (isChanged(o)) setImmediate(askAboutChanges)
   }
   if (closing && ![...opened.values()].some(isChanged)) setImmediate(() => win.close())
 }
@@ -259,12 +311,16 @@ async function openItem({ archive, item, password }, ctx) {
   const dest = await tempFolder("item")
   const parent = path.win32.dirname(item)
   await engine.extract({ archive, items: [item], base: parent === "." ? "" : parent, dest, password }, ctx)
-  const file = path.join(dest, engine.joined(path.win32.basename(item)))
+  // The name on disk can differ from the one in the archive, and it decides what happens on opening.
+  const [name] = await fsp.readdir(dest, { withFileTypes: true })
+  if (!name?.isFile() || RUNNABLE.test(name.name)) throw new engine.EngineError("BLOCKED", "이 파일은 바로 열 수 없습니다. 먼저 압축을 풀어 주세요.")
+  const file = path.join(dest, name.name)
   if (nested) return { archive: file }
   const info = await engine.openArchive(archive, password)
-  // A joined name would be added next to the old one instead of replacing it.
-  if (info.writable && !isTemp(archive) && item === engine.joined(item))
-    opened.set(path.basename(dest), { archive, item, file, format: info.type, password: info.encrypted ? password : undefined, look: lookOf(file), asking: false })
+  // Changes can only go back into an archive that can be written. A joined name would be added next to the old one
+  // instead of replacing it. In all other cases the changed file is offered to be saved somewhere else.
+  const elsewhere = !info.writable || isTemp(archive) || item !== engine.joined(item)
+  opened.set(path.basename(dest), { archive, item, file, elsewhere, format: info.type, password: info.encrypted ? password : undefined, look: lookOf(file), asking: false })
   const failure = await shell.openPath(file)
   if (failure) throw new engine.EngineError("FAILED", "이 파일을 열 프로그램을 찾지 못했습니다.")
   return {}
@@ -286,7 +342,9 @@ async function dragPrepare({ archive, items, base, keepOrigin, password }, ctx) 
   if (ready.key === key && ready.files.every((f) => fs.existsSync(f))) return ready.files
   const dest = await tempFolder("drag")
   await engine.extract({ archive, items, base, dest, keepOrigin, password }, ctx)
-  const files = items.map((i) => path.join(dest, engine.joined(base ? i.slice(base.length + 1) : i))).filter((f) => fs.existsSync(f))
+  let files = items.map((i) => path.join(dest, engine.joined(base ? i.slice(base.length + 1) : i)))
+  // The engine changes names that Windows cannot have.
+  if (!files.every((f) => engine.isInside(dest, f) && fs.existsSync(f))) files = (await fsp.readdir(dest)).map((n) => path.join(dest, n))
   if (!files.length) throw new engine.EngineError("FAILED", "파일을 꺼내지 못했습니다. ‘압축 풀기’를 써 주세요.")
   ready = { key, files }
   return files
@@ -385,6 +443,7 @@ const handlers = {
     const saved = await passwords.all().catch(() => [])
     return saved.length ? engine.matchPassword({ archive: file, passwords: saved }, ctx) : null
   },
+  firstParts: ({ files }) => [...new Set(files.map(engine.firstPart))],
   test: (p, ctx) => engine.test(p, ctx),
   hash: (p, ctx) => engine.hash(p, ctx),
   transfer,
@@ -396,8 +455,9 @@ ipcMain.handle("call", async (event, name, payload = {}, jobId) => {
   if (!Object.hasOwn(handlers, name)) throw new Error(`Unknown call: ${name}`)
   const controller = new AbortController()
   const started = Date.now()
-  if (jobId) jobs.set(jobId, controller)
+  if (jobId) jobs.set(jobId, { name, controller })
   try {
+    if (leaving && WRITING.has(name)) throw new engine.EngineError("CANCELLED", "작업을 취소했습니다.")
     const onProgress = (percent) => {
       if (event.sender.isDestroyed()) return
       event.sender.send("progress", { id: jobId, percent })
@@ -414,6 +474,7 @@ ipcMain.handle("call", async (event, name, payload = {}, jobId) => {
   } finally {
     if (jobId) {
       jobs.delete(jobId)
+      if (leaving && !isBusy()) setImmediate(leave)
       if (!win.isDestroyed()) {
         win.setProgressBar(-1)
         if (!win.isFocused() && Date.now() - started > 3000) win.flashFrame(true)
@@ -421,7 +482,7 @@ ipcMain.handle("call", async (event, name, payload = {}, jobId) => {
     }
   }
 })
-ipcMain.on("cancel", (_e, jobId) => jobs.get(jobId)?.abort())
+ipcMain.on("cancel", (_e, jobId) => jobs.get(jobId)?.controller.abort())
 nativeTheme.on("updated", () => win && !win.isDestroyed() && win.setTitleBarOverlay(overlay()))
 
 if (!app.requestSingleInstanceLock()) app.quit()
@@ -447,7 +508,11 @@ else {
   else openWindow()
   engine.engineInfo().catch(() => {})
   if (first.files.length && !first.action && fs.statSync(first.files[0]).isFile()) engine.openArchive(first.files[0]).catch(() => {})
-  app.on("window-all-closed", () => app.quit())
+  app.on("window-all-closed", () => {
+    // A command from the Explorer menu that comes from now on starts the app anew.
+    app.releaseSingleInstanceLock()
+    app.quit()
+  })
   app.on("quit", () => {
     try {
       if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true })

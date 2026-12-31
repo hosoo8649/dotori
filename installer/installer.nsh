@@ -16,10 +16,21 @@
   !undef ROOT
 !macroend
 
+; Removes a key that other programs use too, but only when nothing is left in it. "/ifempty" alone looks at the keys below
+; it and not at its values. The value without a name is listed as empty, so it is asked for by itself.
+!macro dropIfEmpty KEY
+  ReadRegStr $0 HKCU "${KEY}" ""
+  EnumRegValue $1 HKCU "${KEY}" 0
+  EnumRegValue $2 HKCU "${KEY}" 1
+  ${if} "$0$1$2" == ""
+    DeleteRegKey /ifempty HKCU "${KEY}"
+  ${endif}
+!macroend
+
 !macro removeMenu EXT
   DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\${EXT}\shell\Dotori"
-  DeleteRegKey /ifempty HKCU "Software\Classes\SystemFileAssociations\${EXT}\shell"
-  DeleteRegKey /ifempty HKCU "Software\Classes\SystemFileAssociations\${EXT}"
+  !insertmacro dropIfEmpty "Software\Classes\SystemFileAssociations\${EXT}\shell"
+  !insertmacro dropIfEmpty "Software\Classes\SystemFileAssociations\${EXT}"
 !macroend
 
 !macro forEachExt MACRO
@@ -61,8 +72,8 @@
 
 !macro withdraw EXT
   DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "Dotori.archive"
-  DeleteRegKey /ifempty HKCU "Software\Classes\${EXT}\OpenWithProgids"
-  DeleteRegKey /ifempty HKCU "Software\Classes\${EXT}"
+  !insertmacro dropIfEmpty "Software\Classes\${EXT}\OpenWithProgids"
+  !insertmacro dropIfEmpty "Software\Classes\${EXT}"
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\${EXT}\UserChoice" "ProgId"
   ${if} $0 == "Dotori.archive"
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\${EXT}\UserChoice"
@@ -111,8 +122,8 @@
   ${ifNot} ${isUpdated}
     !insertmacro forEachExt removeMenu
     DeleteRegKey HKCU "Software\Classes\AllFilesystemObjects\shell\DotoriPack"
-    DeleteRegKey /ifempty HKCU "Software\Classes\AllFilesystemObjects\shell"
-    DeleteRegKey /ifempty HKCU "Software\Classes\AllFilesystemObjects"
+    !insertmacro dropIfEmpty "Software\Classes\AllFilesystemObjects\shell"
+    !insertmacro dropIfEmpty "Software\Classes\AllFilesystemObjects"
     Delete "$SENDTO\도토리로 압축하기.lnk"
     !insertmacro forEachOther withdraw
     DeleteRegKey HKCU "Software\Classes\Dotori.archive"

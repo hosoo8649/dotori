@@ -33,6 +33,7 @@ import {
   PreviewDialog,
   PropertiesDialog,
   RepairedDialog,
+  ReplaceDialog,
   SaveBackDialog,
   SettingsDialog,
   type CompressChoice,
@@ -48,7 +49,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioG
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Separator } from "@/components/ui/separator"
 import { Toaster } from "@/components/ui/sonner"
-import { ApiError, call, messageOf, type Archive, type Edited, type Engine, type Repaired, type ShellTask } from "@/lib/api"
+import { ApiError, call, isStopped, messageOf, type Archive, type Edited, type Engine, type Repaired, type ShellTask } from "@/lib/api"
 import { archiveRows, baseName, canPreview, diskRows, formatSize, isArchive, isZip, joinPath, parentDir, searchBelow, sortRows, stem, type Place, type Row, type Sort, type SortKey } from "@/lib/files"
 import { useSettings } from "@/lib/settings"
 
@@ -57,6 +58,7 @@ type Modal =
   | { type: "transfer"; move: boolean; paths: string[]; dest: string }
   | { type: "compress"; files: string[]; needsTar: boolean; dir: string; name: string; error?: string; menu?: boolean }
   | { type: "delete"; rows: Row[] }
+  | { type: "replace"; files: string[]; what: string }
   | { type: "rename"; row: Row }
   | { type: "folder" }
   | { type: "properties"; row: Row | null }
@@ -109,6 +111,9 @@ export default function App() {
   const dragged = useRef(new Set<string>())
   // The open archive has to be read again although the file is the same.
   const stale = useRef(false)
+  // Commands from the Explorer menu that are waiting or running, and whether one of them failed.
+  const menuTasks = useRef(0)
+  const menuFailed = useRef(false)
   // What event listeners call, so that they never use the state of an earlier moment.
   const latest = useRef({} as { show: typeof show; goPath: typeof goPath; runTask: typeof runTask; repair: typeof repair })
   const { place, archive } = view
@@ -163,7 +168,7 @@ export default function App() {
           })
         )
         setAsk(null)
-        if (answer === null) throw new ApiError("CANCELLED", "작업을 취소했습니다.")
+        if (answer === null) throw new ApiError("DISMISSED", "암호를 입력하지 않았습니다.")
         password = answer
       }
     }
@@ -171,10 +176,45 @@ export default function App() {
 
   // With the archive's name, a damaged ZIP is offered to be repaired.
   const report = useCallback((e: unknown, file?: string) => {
-    if (e instanceof ApiError && e.code === "CANCELLED") return void toast("작업을 취소했습니다.")
+    if (isStopped(e, "CANCELLED", "DISMISSED")) return void toast("작업을 취소했습니다.")
     const fixable = file && isZip(file) && e instanceof ApiError && ["DAMAGED", "NOT_ARCHIVE"].includes(e.code)
     toast.error(messageOf(e), fixable ? { duration: 15000, action: { label: "복구하기", onClick: () => void latest.current.repair(file) } } : undefined)
   }, [])
+
+  // One archive after another. One that fails does not keep the ones after it from being done, and is named at the end.
+  // Returns whether everything went well.
+  const forEach = useCallback(
+    async (files: string[], problem: string, run: (file: string) => Promise<void>) => {
+      const failed: { file: string; error: unknown }[] = []
+      for (const [i, file] of files.entries()) {
+        try {
+          await run(file)
+        } catch (error) {
+          if (isStopped(error, "CANCELLED")) {
+            const done = i - failed.length
+            toast("작업을 취소했습니다.", { description: done ? `압축 파일 ${done}개는 이미 끝났습니다.` : undefined })
+            return false
+          }
+          failed.push({ file, error })
+        }
+      }
+      if (files.length === 1 && failed.length) report(failed[0].error, failed[0].file)
+      else if (failed.length)
+        toast.error(`압축 파일 ${files.length}개 중 ${failed.length}${problem}`, {
+          duration: 15000,
+          description: (
+            <ul className="break-all">
+              {failed.slice(0, 5).map((f) => (
+                <li key={f.file}>{`${baseName(f.file)}: ${messageOf(f.error)}`}</li>
+              ))}
+              {failed.length > 5 && <li>외 {failed.length - 5}개</li>}
+            </ul>
+          ),
+        })
+      return !failed.length
+    },
+    [report]
+  )
 
   const load = useCallback(
     async (next: Place): Promise<View> => {
@@ -241,17 +281,22 @@ export default function App() {
     }
     try {
       let dest = ""
-      for (const file of files)
+      const fine = await forEach(files, "개를 풀지 못했습니다.", async (file) => {
         dest = await unlock(file, (password) =>
           work(`${baseName(file)} 푸는 중`, (id) =>
             call("extract", { archive: file, dest: parentDir(file), overwrite: "rename", smart: settings.smart, own: action === "folder", keepOrigin: settings.keepOrigin, password }, id)
           )
         )
-      toast.success("압축을 풀었습니다.", { description: dest, action: { label: "폴더 열기", onClick: () => void call("showFolder", { dir: dest }) } })
-      if (settings.openAfter) await call("showFolder", { dir: dest })
+      })
+      if (fine) toast.success("압축을 풀었습니다.", { description: dest, action: { label: "폴더 열기", onClick: () => void call("showFolder", { dir: dest }) } })
+      if (dest && settings.openAfter) await call("showFolder", { dir: dest })
       if (!inArchive) await refresh()
-      await call("menuDone", undefined)
+      // What went wrong has to be seen, so the window stays from then on. Otherwise it goes after the last task.
+      if (!fine) menuFailed.current = true
+      if (menuFailed.current) await call("showWindow", undefined)
+      else if (menuTasks.current === 1) await call("menuDone", undefined)
     } catch (e) {
+      menuFailed.current = true
       await call("showWindow", undefined)
       report(e)
     }
@@ -285,7 +330,10 @@ export default function App() {
     }, report)
     // One after another, because Explorer can send several.
     let queue = Promise.resolve()
-    const offTask = window.sevenZip.on("shell-action", (task: ShellTask) => void (queue = queue.then(() => latest.current.runTask(task))))
+    const offTask = window.sevenZip.on("shell-action", (task: ShellTask) => {
+      menuTasks.current++
+      queue = queue.then(() => latest.current.runTask(task)).finally(() => void menuTasks.current--)
+    })
     const offEdited = window.sevenZip.on("edited", (list: Edited[]) => setEdited((old) => [...old, ...list]))
     const offPath = window.sevenZip.on("open-path", (file: string) => void latest.current.goPath(file))
     const offProgress = window.sevenZip.on("progress", (p: { id: string; percent: number }) => setJob((j) => (j?.id === p.id ? { ...j, percent: p.percent } : j)))
@@ -353,42 +401,47 @@ export default function App() {
     setModal({ type: "compress", files, needsTar: folder || files.length > 1, dir, name, menu })
   }
 
-  const addToArchive = async (files: string[]) => {
+  const addToArchive = async (files: string[], replace = false) => {
     if (place.kind !== "archive" || !archive || !files.length) return
     try {
       const locked = archive.encrypted
       // New files get the same password, so nothing lands unprotected in a locked archive.
       if (locked) await unlock(place.file, (password) => call("test", { archive: place.file, password }))
       const password = locked ? passwords.current.get(place.file) : undefined
-      await work("파일 추가 중", (id) => call("add", { archive: place.file, files, format: archive.type, password }, id))
+      await work("파일 추가 중", (id) => call("add", { archive: place.file, files, format: archive.type, password, replace }, id))
       toast.success(`파일 ${files.length}개를 추가했습니다.`, { description: place.inner ? "압축 파일의 맨 위 폴더에 들어갔습니다." : undefined })
       await refresh()
     } catch (e) {
-      report(e)
+      if (e instanceof ApiError && e.code === "TAKEN") setModal({ type: "replace", files, what: e.message })
+      else report(e)
     }
   }
 
   const doExtract = async (m: Extract<Modal, { type: "extract" }>, c: ExtractChoice) => {
     setModal(null)
-    let current = ""
     try {
       let dest = c.dest
-      for (const file of m.archives) {
-        current = file
+      let done = 0
+      const archives = await call("firstParts", { files: m.archives })
+      const fine = await forEach(archives, "개를 풀지 못했습니다.", async (file) => {
         dest = await unlock(file, (password) =>
           work(`${baseName(file)} 푸는 중`, (id) =>
             call("extract", { archive: file, items: m.items, base: m.base, dest: c.dest, overwrite: c.overwrite, smart: c.smart, keepOrigin: settings.keepOrigin, password }, id)
           )
         )
-        if (c.trash) await call("trashArchive", { file })
-      }
-      if (m.archives.length > 1) dest = c.dest
-      toast.success(c.trash ? "압축을 풀고 압축 파일은 휴지통으로 옮겼습니다." : "압축을 풀었습니다.", { description: dest, action: { label: "폴더 열기", onClick: () => void call("showFolder", { dir: dest }) } })
-      if (c.openAfter) await call("showFolder", { dir: dest })
+        done++
+        if (c.trash)
+          await call("trashArchive", { file }).catch(() => {
+            throw new ApiError("TRASH", "압축은 풀었지만 압축 파일을 휴지통으로 옮기지 못했습니다.")
+          })
+      })
+      if (archives.length > 1) dest = c.dest
+      if (fine) toast.success(c.trash ? "압축을 풀고 압축 파일은 휴지통으로 옮겼습니다." : "압축을 풀었습니다.", { description: dest, action: { label: "폴더 열기", onClick: () => void call("showFolder", { dir: dest }) } })
+      if (done && c.openAfter) await call("showFolder", { dir: dest })
       if (!inArchive) await refresh()
-      else if (c.trash) await show({ kind: "disk", dir: here })
+      else if (fine && c.trash) await show({ kind: "disk", dir: here })
     } catch (e) {
-      report(e, current)
+      report(e)
     }
   }
 
@@ -410,9 +463,9 @@ export default function App() {
   }
 
   // One archive for each file, named after it. Files that differ only in their ending keep it in the name.
-  const compressEach = async (files: string[], c: CompressChoice, { dest, file: fileExt, folder: folderExt }: NonNullable<CompressExtra["each"]>) => {
+  const compressEach = async (files: string[], c: CompressChoice, { dest, file: fileExt, folder: folderExt, whole }: NonNullable<CompressExtra["each"]>) => {
     const folders = await Promise.all(files.map(async (f) => (await call("resolve", { target: f })) === "folder"))
-    const names = files.map((f, i) => (folders[i] ? baseName(f) : stem(baseName(f))))
+    const names = files.map((f, i) => (folders[i] || whole ? baseName(f) : stem(baseName(f))))
     const shared = (name: string) => names.filter((n) => n.toLowerCase() === name.toLowerCase()).length > 1
     let made = ""
     for (const [i, file] of files.entries()) {
@@ -429,8 +482,7 @@ export default function App() {
         : await work(`${baseName(c.archive)} 만드는 중`, (id) => call("add", { ...c, files: m.files, create: true }, id))
       setModal(null)
       if (remember && c.password) await call("addPassword", { name: each ? `${baseName(each.dest)} 압축 파일` : baseName(c.archive), password: c.password }).catch(() => toast.error("암호를 저장하지 못했습니다."))
-      const made = c.volume ? `${last}.001` : last
-      toast.success(each ? `압축 파일 ${m.files.length}개를 만들었습니다.` : "압축했습니다.", { description: each ? each.dest : baseName(made), action: { label: "위치 열기", onClick: () => void call("reveal", { file: made }) } })
+      toast.success(each ? `압축 파일 ${m.files.length}개를 만들었습니다.` : "압축했습니다.", { description: each ? each.dest : baseName(last), action: { label: "위치 열기", onClick: () => void call("reveal", { file: last }) } })
       if (!inArchive) await refresh()
     } catch (e) {
       if (e instanceof ApiError && e.code === "EXISTS") setModal({ ...m, error: e.message })
@@ -442,16 +494,14 @@ export default function App() {
   }
 
   const doTest = async () => {
-    const files = place.kind === "archive" ? [place.file] : pickedArchives.map((r) => r.path)
-    let current = ""
     try {
-      for (const file of files) {
-        current = file
+      const files = await call("firstParts", { files: place.kind === "archive" ? [place.file] : pickedArchives.map((r) => r.path) })
+      const fine = await forEach(files, "개에 문제가 있습니다.", async (file) => {
         await unlock(file, (password) => work(`${baseName(file)} 검사 중`, (id) => call("test", { archive: file, password }, id)))
-      }
-      toast.success("오류가 없습니다.", { description: files.length === 1 ? baseName(files[0]) : `압축 파일 ${files.length}개` })
+      })
+      if (fine) toast.success("오류가 없습니다.", { description: files.length === 1 ? baseName(files[0]) : `압축 파일 ${files.length}개` })
     } catch (e) {
-      report(e, current)
+      report(e)
     }
   }
 
@@ -486,7 +536,7 @@ export default function App() {
     try {
       if (!save) return await call("answerChange", { id: item.id, save })
       await work(`${item.name} 저장하는 중`, (id) => call("answerChange", { id: item.id, save }, id))
-      toast.success("바뀐 내용을 압축 파일에 저장했습니다.", { description: item.name })
+      toast.success(item.elsewhere ? "바뀐 파일을 저장했습니다." : "바뀐 내용을 압축 파일에 저장했습니다.", { description: item.name })
       if (place.kind === "archive" && place.file === item.archive) await refresh()
     } catch (e) {
       report(e)
@@ -794,6 +844,17 @@ export default function App() {
       )}
       {modal?.type === "compress" && <CompressDialog key={modal.files.length} {...modal} engine={engine} onSubmit={(c, extra) => doCompress(modal, c, extra)} onClose={() => setModal(null)} />}
       {modal?.type === "delete" && <DeleteDialog rows={modal.rows} permanent={inArchive} onConfirm={() => doDelete(modal.rows)} onClose={() => setModal(null)} />}
+      {modal?.type === "replace" && place.kind === "archive" && (
+        <ReplaceDialog
+          what={modal.what}
+          archive={place.file}
+          onConfirm={() => {
+            setModal(null)
+            void addToArchive(modal.files, true)
+          }}
+          onClose={() => setModal(null)}
+        />
+      )}
       {modal?.type === "rename" && <NameDialog title="이름 바꾸기" submit="바꾸기" initial={modal.row.name} onSubmit={(n) => doName(n, modal.row)} onClose={() => setModal(null)} />}
       {modal?.type === "folder" && <NameDialog title="새 폴더" submit="만들기" initial="" onSubmit={(n) => doName(n, null)} onClose={() => setModal(null)} />}
       {modal?.type === "properties" && <PropertiesDialog row={modal.row} archive={archive} onClose={() => setModal(null)} />}

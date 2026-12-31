@@ -40,6 +40,8 @@ export const parentDir = (p: string) => {
 }
 export const joinPath = (dir: string, name: string) => (dir.endsWith("\\") ? dir + name : `${dir}\\${name}`)
 export const stem = (name: string) => name.replace(/(\.tar)?\.[^.\\]+$/i, "") || name
+// With the dot, or nothing.
+export const endingOf = (name: string) => name.slice(stem(name).length)
 
 export function diskRows(items: DiskItem[]): Row[] {
   return items.map((i) => ({ ...i, packed: null, attributes: null, encrypted: false, crc: null, method: null, comment: null, files: null }))

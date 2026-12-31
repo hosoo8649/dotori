@@ -87,6 +87,9 @@ test("archives in several parts: joined, and a missing or later part is named", 
     fs.renameSync(at(folder, second), at(folder, "away"))
     await assert.rejects(engine.openArchive(at(folder, first)), (e) => e.code === "MISSING_PART" && e.message.includes(second), first)
     fs.renameSync(at(folder, "away"), at(folder, second))
+    // Parts of other archives with a similar name are not theirs.
+    for (const n of ["split_store.r00", "split_store.z01", "split_store.vol9.egg"]) if (!parts.includes(n)) fs.writeFileSync(at(folder, n), "")
+    assert.deepEqual((await engine.partsOf(at(folder, first))).map((f) => path.basename(f)).sort(), [...parts].sort())
   }
   await assert.rejects(engine.openArchive(at("egg", "split_store.vol2.egg")), (e) => e.code === "MISSING_PART" && e.message.includes("split_store.vol1.egg"))
 })

@@ -5,6 +5,7 @@ const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
 const engine = require("../electron/engine.cjs")
+const oldZip = require("./old-zip.cjs")
 
 let root
 const at = (...p) => path.join(root, ...p)
@@ -179,4 +180,50 @@ test("any single damaged spot: what is saved is always correct", async () => {
     fs.rmSync(archive)
   }
   assert.ok(renamed <= 4, `${renamed} files came back under a damaged name`)
+})
+
+test("a download that stopped inside a ZIP within the ZIP: its files are not taken for the outer ones", async () => {
+  const pad = crypto.randomBytes(20000)
+  const inner = oldZip([["읽어보기.txt", "안쪽"], ["안쪽만.bin", pad]])
+  const outer = oldZip([["읽어보기.txt", "바깥쪽"], ["속.zip", inner], ["끝.bin", pad]])
+  const texts = async (name, zip) => {
+    fs.writeFileSync(at(name), zip)
+    const { archive, saved, lost, complete } = await engine.repair({ archive: at(name) })
+    const names = (await engine.openArchive(archive)).entries.map((e) => e.path).sort()
+    return { names, saved, lost, complete, text: (await engine.readItem({ archive, item: "읽어보기.txt" })).toString() }
+  }
+  const inside = outer.indexOf(inner)
+  // Within the inner ZIP, with its first file whole.
+  assert.deepEqual(await texts("in-in.zip", outer.subarray(0, inside + 400)), { names: ["읽어보기.txt"], saved: 1, lost: ["속.zip"], complete: false, text: "바깥쪽" })
+  // Right after the inner ZIP, whose list of files is then the only one there is.
+  assert.deepEqual(await texts("in-after.zip", outer.subarray(0, inside + inner.length + 100)), { names: ["속.zip", "읽어보기.txt"].sort(), saved: 2, lost: ["끝.bin"], complete: false, text: "바깥쪽" })
+  // The inner ZIP comes first and is broken in the middle, with bytes missing.
+  const first = oldZip([["속.zip", inner], ["읽어보기.txt", "바깥쪽"]])
+  const from = first.indexOf(inner) + 5000
+  assert.deepEqual(await texts("in-gap.zip", Buffer.concat([first.subarray(0, from), first.subarray(from + 3000)])), { names: ["읽어보기.txt"], saved: 1, lost: ["속.zip"], complete: true, text: "바깥쪽" })
+})
+
+test("damaged numbers that point past the end do not stop the repair", async () => {
+  const zip = oldZip([["하나.txt", "one"], ["둘.txt", "two"], ["셋.txt", "three"]])
+  const second = zip.indexOf("PK\x01\x02", zip.indexOf("PK\x01\x02") + 4)
+  for (const value of [0x7fffffff, zip.length, 0xfffffffe]) {
+    zip.writeUInt32LE(value, second + 42)
+    zip.fill(0, zip.indexOf("PK\x03\x04", 10) + 4, zip.indexOf("PK\x03\x04", 10) + 26)
+    fs.writeFileSync(at("past.zip"), zip)
+    const { saved, lost } = await engine.repair({ archive: at("past.zip") })
+    assert.deepEqual([saved, lost], [2, ["둘.txt"]])
+  }
+})
+
+test("without the list at the end it is said that more may be missing", async () => {
+  const zip = oldZip(Array.from({ length: 50 }, (_, i) => [`${i}.txt`, `파일 ${i}`]))
+  fs.writeFileSync(at("fifty.zip"), zip.subarray(0, 120))
+  const cut = await engine.repair({ archive: at("fifty.zip") })
+  assert.equal(cut.complete, false)
+  assert.ok(cut.saved < 5)
+  // In the contents of the first one.
+  zip[37] ^= 1
+  fs.writeFileSync(at("fifty2.zip"), zip)
+  const { saved, lost, complete } = await engine.repair({ archive: at("fifty2.zip") })
+  assert.deepEqual([saved, lost.length, complete], [49, 1, true])
 })

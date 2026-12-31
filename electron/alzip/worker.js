@@ -146,7 +146,13 @@ async function run() {
     } finally {
       if (out) fs.closeSync(out)
     }
-    if (target && job.origin) fs.writeFileSync(`${target}:Zone.Identifier`, job.origin)
+    if (target && job.origin) {
+      try {
+        fs.writeFileSync(`${target}:Zone.Identifier`, job.origin)
+      } catch {
+        // USB drives with FAT32 or exFAT cannot hold this mark. The file itself is fine.
+      }
+    }
     if (target && entry.mtime) fs.utimesSync(target, entry.mtime, entry.mtime)
   }
   return null

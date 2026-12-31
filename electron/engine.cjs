@@ -53,6 +53,10 @@ function classifyFailure(text, code) {
   return new EngineError("FAILED", detail || `7-Zip 작업에 실패했습니다. (코드 ${code})`)
 }
 
+// Windows takes names that differ only in upper and lower case for the same one, archives do not. With this the engine
+// touches only the one that was meant.
+const EXACT = "-ssc"
+
 // raw gives the output back as bytes; limit stops the engine when a file turns out larger than its listing says.
 function run([command, ...args], { password, passwordTwice = false, onProgress, signal, cwd, raw = false, limit = Infinity } = {}) {
   const exe = locateEngine()
@@ -240,32 +244,81 @@ async function openArchive(file, password) {
   }
 }
 
+// How the parts of a split archive are named: what the name ends in, and the ending of part n, counted from 0.
+const digits = (n, width) => String(n).padStart(width, "0")
+const NUMBERED = [
+  [/\.(\d{3})$/, (n) => `.${digits(n + 1, 3)}`],
+  [/\.part(\d+)\.rar$/i, (n, width) => `.part${digits(n + 1, width)}.rar`],
+  [/\.vol(\d+)\.egg$/i, (n, width) => `.vol${digits(n + 1, width)}.egg`],
+]
+// These do not tell from the name whether there are more parts, only the archive does. The given file comes on top.
+const lettered = (first) => (n) => `.${String.fromCharCode(first.charCodeAt(0) + Math.floor(n / 100))}${digits(n % 100, 2)}`
+const PLAIN = [
+  [/\.alz$/i, lettered("a")],
+  [/\.zip$/i, (n) => `.z${digits(n + 1, 2)}`],
+  [/\.rar$/i, lettered("r")],
+]
+
 // Every file of an archive that was saved in several parts, so that all of them can be thrown away together.
+// Only parts that follow on each other count, because other files can have similar names.
 async function partsOf(file) {
   const { dir, base } = path.parse(file)
-  const numbered = [
-    [/\.\d{3}$/, /^\.\d{3}$/],
-    [/\.part\d+\.rar$/i, /^\.part\d+\.rar$/i],
-    [/\.vol\d+\.egg$/i, /^\.vol\d+\.egg$/i],
-  ]
-  // These names do not tell whether there are more parts, only the archive does.
-  const plain = [
-    [/\.alz$/i, /^\.(alz|[a-z]\d\d)$/i],
-    [/\.zip$/i, /^\.(zip|z\d\d)$/i],
-    [/\.rar$/i, /^\.(rar|r\d\d)$/i],
-  ]
-  const fits = ([own]) => own.test(base)
-  const rule = numbered.find(fits) ?? ((await openArchive(file).catch(() => null))?.parts && plain.find(fits))
+  const fits = ([ending]) => ending.test(base)
+  const numbered = NUMBERED.find(fits)
+  const rule = numbered ?? ((await openArchive(file).catch(() => null))?.parts && PLAIN.find(fits))
   if (!rule) return [file]
-  const stem = base.replace(rule[0], "")
-  const names = (await fsp.readdir(dir)).filter((n) => n.toLowerCase().startsWith(stem.toLowerCase()) && rule[1].test(n.slice(stem.length)))
-  return names.map((n) => path.join(dir, n))
+  const [ending, name] = rule
+  const { index, 1: number } = base.match(ending)
+  const parts = numbered ? [] : [file]
+  for (let n = 0; ; n++) {
+    const part = path.join(dir, base.slice(0, index) + name(n, number?.length))
+    if (!fs.existsSync(part)) break
+    parts.push(part)
+  }
+  return parts.length ? parts : [file]
+}
+
+const isPart = (file) => NUMBERED.some(([ending]) => ending.test(file))
+
+// A split archive is opened by its first part. Any other part leads to that one, so that it is not unpacked once per part.
+function firstPart(file) {
+  const { dir, base } = path.parse(file)
+  const rule = NUMBERED.find(([ending]) => ending.test(base))
+  if (!rule) return file
+  const { index, 1: number } = base.match(rule[0])
+  const first = path.join(dir, base.slice(0, index) + rule[1](0, number.length))
+  return Number(number) > 1 && fs.existsSync(first) ? first : file
 }
 
 const isInside = (parent, child) => {
   const rel = path.relative(parent, child)
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
 }
+
+// A folder for half-finished work, right where the result will be. It goes away whatever happens, so a cancelled job
+// leaves nothing behind.
+async function withStage(dir, fn) {
+  const stage = await fsp.mkdtemp(path.join(dir, ".dotori-")).catch((e) => {
+    throw ["EPERM", "EACCES", "EROFS"].includes(e.code) ? new EngineError("ACCESS", "이 위치에 파일을 만들 권한이 없습니다. 다른 폴더에서 다시 해 주세요.") : e
+  })
+  try {
+    return await fn(stage)
+  } finally {
+    await fsp.rm(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+}
+
+// Changes an archive. The engine writes a new one into the stage and then puts it in the place of the old one.
+const change = (archive, fn) =>
+  withStage(path.dirname(archive), async (stage) => {
+    try {
+      return await fn(`-w${stage}`)
+    } finally {
+      // Stopped right between removing the old one and moving in the new one, which is complete by then.
+      const [copy] = fs.existsSync(archive) ? [] : await fsp.readdir(stage)
+      if (copy) await fsp.rename(path.join(stage, copy), archive)
+    }
+  })
 
 async function freeName(target) {
   const { dir, name, ext } = path.parse(target)
@@ -279,23 +332,26 @@ async function freeName(target) {
 const joined = (name) => name.normalize("NFC")
 
 // Copies or moves src to dst, merging folders and applying the overwrite rule to files.
-async function transferInto(src, dst, { overwrite, move, signal, join = false }) {
+// written holds what this job has put there itself. The rule is not meant for those, so none of them is lost.
+async function transferInto(src, dst, { overwrite, move, signal, join = false, written = new Set() }) {
   if (signal?.aborted) throw new EngineError("CANCELLED", "작업을 취소했습니다.")
   const srcStat = await fsp.lstat(src)
   const dstStat = await fsp.lstat(dst).catch(() => null)
   if (srcStat.isDirectory()) {
     if (dstStat && !dstStat.isDirectory()) throw new EngineError("CONFLICT", `같은 이름의 파일이 있습니다: ${path.basename(dst)}`)
     await fsp.mkdir(dst, { recursive: true })
-    for (const name of await fsp.readdir(src)) await transferInto(path.join(src, name), path.join(dst, join ? joined(name) : name), { overwrite, move, signal, join })
+    for (const name of await fsp.readdir(src)) await transferInto(path.join(src, name), path.join(dst, join ? joined(name) : name), { overwrite, move, signal, join, written })
     // Skipped files stay in the source, so only an empty folder is removed.
     if (move) await fsp.rmdir(src).catch(() => {})
     return
   }
   if (dstStat) {
-    if (overwrite === "skip") return
-    if (overwrite === "rename") dst = await freeName(dst)
+    const own = written.has(dst.toLowerCase())
+    if (overwrite === "skip" && !own) return
+    if (overwrite === "rename" || own) dst = await freeName(dst)
     else if (dstStat.isDirectory()) throw new EngineError("CONFLICT", `같은 이름의 폴더가 있습니다: ${path.basename(dst)}`)
   }
+  written.add(dst.toLowerCase())
   if (move) {
     try {
       return await fsp.rename(src, dst)
@@ -310,8 +366,37 @@ async function transferInto(src, dst, { overwrite, move, signal, join = false })
 const archiveStem = (file) =>
   path.basename(file).replace(/\.\d{3}$/, "").replace(/(\.tar)?\.[^.]+$/i, "").replace(/[. ]+$/, "") || "압축 풀기"
 
+// The parts of a path that say where it is. Some archives write "." or ".." in front, which the engine leaves out.
+const steps = (p) => p.split("\\").filter((name) => name && name !== "." && name !== "..")
+
 // Smart extraction: a single top-level item goes straight to dest, anything else gets its own folder.
-const needsFolder = (entries) => new Set(entries.map((e) => e.path.split("\\")[0])).size > 1
+const needsFolder = (entries) => new Set(entries.map((e) => steps(e.path)[0]).filter(Boolean)).size > 1
+
+// Files that Windows would take for the same one. exact: one name is there several times. alike: names differ a little.
+function findDoubles(entries) {
+  const seen = new Map()
+  const found = { exact: false, alike: false }
+  for (const e of entries) {
+    if (e.folder) continue
+    const key = joined(e.path).toLowerCase().replace(/[<>:"|?*]/g, "_")
+    const other = seen.get(key)
+    if (other === undefined) seen.set(key, e.path)
+    else found[other === e.path ? "exact" : "alike"] = true
+  }
+  return found
+}
+
+// Where the folder being viewed ended up. The way down is followed on disk, because the engine changes names that Windows
+// cannot have. So it never leads out of the folder that was just unpacked, whatever the archive says.
+async function followDown(from, base) {
+  for (const name of steps(base)) {
+    const inside = await fsp.readdir(from, { withFileTypes: true })
+    const next = inside.find((d) => d.name === name) ?? inside[0]
+    if (!next?.isDirectory()) break
+    from = path.join(from, next.name)
+  }
+  return from
+}
 async function ownFolder(archive, dest, overwrite) {
   const folder = path.join(dest, archiveStem(archive))
   return overwrite === "rename" && fs.existsSync(folder) ? freeName(folder) : folder
@@ -322,36 +407,36 @@ async function checkPassword({ entries, solid }, archive, password, ctx) {
   const files = entries.filter((e) => e.encrypted && !e.folder && e.size > 0)
   // The first one is reached soonest in a solid archive, the smallest one is quickest in others.
   const locked = solid || !files.length ? files[0] : files.reduce((a, b) => (b.packed < a.packed ? b : a))
-  if (locked) await withListFile([locked.path], (list) => run(["t", archive, "-y", "-spd", ...nameArgs(archive), list], { password, signal: ctx.signal }))
+  if (locked) await withListFile([locked.path], (list) => run(["t", archive, "-y", "-spd", EXACT, ...nameArgs(archive), list], { password, signal: ctx.signal }))
 }
 
 // items are paths inside the archive; base is the folder being viewed, which is stripped from the result.
 // own always makes a folder named after the archive. Returns the folder the files ended up in.
 async function extract({ archive, items = [], base = "", dest, overwrite = "rename", smart = false, own = false, keepOrigin = true, password }, ctx = {}) {
-  const flag = OVERWRITE_FLAGS[overwrite]
-  if (!flag) throw new EngineError("BAD_REQUEST", "알 수 없는 덮어쓰기 방식입니다.")
+  if (!Object.hasOwn(OVERWRITE_FLAGS, overwrite)) throw new EngineError("BAD_REQUEST", "알 수 없는 덮어쓰기 방식입니다.")
   const info = await openArchive(archive, password)
   const { entries } = info
   if (!info.alzip) await checkPassword(info, archive, password, ctx)
   if (!items.length && (own || (smart && needsFolder(entries)))) dest = await ownFolder(archive, dest, overwrite)
   await fsp.mkdir(dest, { recursive: true })
-  const unpack = (target, list) =>
-    run(["x", archive, `-o${target}`, "-y", flag, "-spd", ...nameArgs(archive), ...(keepOrigin ? ["-snz"] : []), ...(list ? [list] : [])], { password, ...ctx })
+  const unpack = (target, list, flag) =>
+    run(["x", archive, `-o${target}`, "-y", flag, "-spd", EXACT, ...nameArgs(archive), ...(keepOrigin ? ["-snz"] : []), ...(list ? [list] : [])], { password, ...ctx })
   const origin = info.alzip && keepOrigin ? await originOf(archive) : null
   const unpackAlzip = (target) => alzipJob("extract", { file: archive, type: info.type, items, dest: target, password, origin }, ctx)
-  const unpackItems = (target) => (info.alzip ? unpackAlzip(target) : items.length ? withListFile(items, (list) => unpack(target, list)) : unpack(target))
+  const unpackItems = (target, flag) => (info.alzip ? unpackAlzip(target) : items.length ? withListFile(items, (list) => unpack(target, list, flag)) : unpack(target, null, flag))
   const join = entries.some((e) => e.path !== joined(e.path))
-  if (!base && !join && !info.alzip) await unpackItems(dest)
-  else {
-    const staging = await fsp.mkdtemp(path.join(dest, ".dotori-"))
-    try {
-      await unpackItems(staging)
-      const root = path.join(staging, base)
-      for (const name of await fsp.readdir(root)) await transferInto(path.join(root, name), path.join(dest, join ? joined(name) : name), { overwrite, move: true, signal: ctx.signal, join })
-    } finally {
-      await fsp.rm(staging, { recursive: true, force: true })
-    }
-  }
+  // With "rename" the engine keeps them all by itself.
+  const doubles = overwrite === "rename" && info.type !== "tar" ? {} : findDoubles(entries)
+  // A TAR is updated by adding the newer file at its end, so there the last one counts. Elsewhere all of them are kept.
+  const newest = info.type === "tar" && doubles.exact && !doubles.alike
+  if (!base && !join && !info.alzip && !newest && (overwrite === "rename" || (!doubles.exact && !doubles.alike))) await unpackItems(dest, OVERWRITE_FLAGS[overwrite])
+  else
+    await withStage(dest, async (stage) => {
+      await unpackItems(stage, newest ? OVERWRITE_FLAGS.overwrite : OVERWRITE_FLAGS.rename)
+      const root = await followDown(stage, base)
+      const rule = { overwrite, move: true, signal: ctx.signal, join, written: new Set() }
+      for (const name of await fsp.readdir(root)) await transferInto(path.join(root, name), path.join(dest, join ? joined(name) : name), rule)
+    })
   return dest
 }
 
@@ -359,7 +444,7 @@ async function extract({ archive, items = [], base = "", dest, overwrite = "rena
 async function readItem({ archive, item, password, limit }, ctx = {}) {
   const alz = await alzip.typeOf(archive)
   if (alz) return Buffer.from(await alzipJob("read", { file: archive, type: alz, item, password, limit }, ctx))
-  return withListFile([item], (list) => run(["x", archive, "-so", "-y", "-spd", ...nameArgs(archive), list], { password, raw: true, limit, signal: ctx.signal }))
+  return withListFile([item], (list) => run(["x", archive, "-so", "-y", "-spd", EXACT, ...nameArgs(archive), list], { password, raw: true, limit, signal: ctx.signal }))
 }
 
 let infoCache
@@ -384,11 +469,36 @@ async function readInfo() {
   return infoCache
 }
 
-// Returns the path of the archive. unique gives a new archive another name when its name is taken.
-async function add({ archive, files, format, level = 5, password, encryptNames = false, volume, sfx = false, create = false, unique = false, cwd }, ctx = {}) {
+// The files of an archive that adding these would replace, and whether their names are the same to the letter.
+async function takenNames({ archive, files, password, cwd = "" }) {
+  const byName = new Map()
+  for (const e of (await openArchive(archive, password)).entries) if (!e.folder) byName.set(e.path.toLowerCase(), [...(byName.get(e.path.toLowerCase()) ?? []), e.path])
+  const taken = []
+  let exact = true
+  const look = async (file, name) => {
+    // What cannot be read is left for the engine to report.
+    const stat = await fsp.stat(file).catch(() => null)
+    if (stat?.isDirectory()) {
+      for (const n of await fsp.readdir(file).catch(() => [])) await look(path.join(file, n), path.join(name, n))
+      return
+    }
+    const same = byName.get(name.toLowerCase())
+    if (!same) return
+    taken.push(same.find((n) => n === name) ?? same[0])
+    exact &&= same.includes(name)
+  }
+  for (const file of files) await look(path.resolve(cwd, file), cwd ? file : path.basename(file))
+  return { taken, exact }
+}
+
+// Returns the path of the first file it made. unique gives a new archive another name when its name is taken.
+// Files with the same name in an existing archive are only replaced with replace.
+async function add({ archive, files, format, level = 5, password, encryptNames = false, volume, sfx = false, create = false, unique = false, replace = false, cwd }, ctx = {}) {
   const { dir, name, ext } = path.parse(archive)
-  for (let n = 1; unique && (fs.existsSync(archive) || fs.existsSync(`${archive}.001`)); n++) archive = path.join(dir, `${name}_${n}${ext}`)
-  if (create && (fs.existsSync(archive) || fs.existsSync(`${archive}.001`))) throw new EngineError("EXISTS", "같은 이름의 압축 파일이 이미 있습니다.")
+  // A self-extracting archive in parts is made of name.exe, name.7z.001 and so on.
+  const isTaken = (file) => [file, `${file}.001`, ...(sfx ? [file.replace(/\.exe$/i, ".7z.001")] : [])].some((f) => fs.existsSync(f))
+  for (let n = 1; unique && isTaken(archive); n++) archive = path.join(dir, `${name}_${n}${ext}`)
+  if (create && isTaken(archive)) throw new EngineError("EXISTS", "같은 이름의 압축 파일이 이미 있습니다.")
   if (!files?.length) throw new EngineError("BAD_REQUEST", "추가할 파일이 없습니다.")
   const info = await engineInfo()
   const spec = info?.formats.find((f) => f.name === format && f.create)
@@ -398,8 +508,8 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
   // Programs do not agree on how other letters are turned into a ZIP password, so 7-Zip refuses them.
   if (password && format === "zip" && /[^\x20-\x7e]/.test(password)) throw new EngineError("BAD_PASSWORD", "ZIP 암호에는 영문, 숫자, 기호만 쓸 수 있습니다. 한글 암호를 쓰려면 7Z 형식을 골라 주세요.")
   if (volume && !/^\d+[kmg]$/.test(volume)) throw new EngineError("BAD_REQUEST", "분할 크기가 올바르지 않습니다.")
-  const pack = async (target, type, list) => {
-    const args = [target, `-t${type}`, "-spd", "-y"]
+  const pack = async (target, type, list, ...extra) => {
+    const args = [target, ...extra, `-t${type}`, "-spd", "-y"]
     if (type !== "tar" && type !== "wim") args.push(`-mx=${Math.min(MAX_LEVEL, Math.max(0, Number(level) || 0))}`)
     if (type === format) {
       if (password) args.push("-p", ...(format === "zip" ? ["-mem=AES256"] : encryptNames ? ["-mhe=on"] : []))
@@ -408,20 +518,30 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
     }
     await withListFile(list, (file) => run(["a", ...args, file], { password, passwordTwice: true, cwd, ...ctx }))
   }
-  // gzip, xz and similar hold one file, so several files or a folder are packed into a tar first.
-  if (!spec.single || (files.length === 1 && (await fsp.stat(files[0])).isFile())) {
-    await pack(archive, format, files)
+  if (!create && fs.existsSync(archive)) {
+    const { taken, exact } = await takenNames({ archive, files, password, cwd })
+    if (taken.length && !replace) throw new EngineError("TAKEN", taken.length > 1 ? `"${taken[0]}" 외 ${taken.length - 1}개` : `"${taken[0]}"`)
+    await change(archive, (stage) => pack(archive, format, files, stage, ...(exact ? [EXACT] : [])))
     return archive
   }
-  const staging = await fsp.mkdtemp(path.join(os.tmpdir(), "dotori-tar-"))
-  try {
-    const tar = path.join(staging, `${archiveStem(archive)}.tar`)
-    await pack(tar, "tar", files)
-    await pack(archive, format, [tar])
-    return archive
-  } finally {
-    await fsp.rm(staging, { recursive: true, force: true })
-  }
+  await fsp.mkdir(dir, { recursive: true })
+  return withStage(dir, async (stage) => {
+    const target = path.join(stage, path.basename(archive))
+    // gzip, xz and similar hold one file, so several files or a folder are packed into a tar first.
+    if (!spec.single || (files.length === 1 && (await fsp.stat(files[0])).isFile())) await pack(target, format, files)
+    else {
+      const inner = path.join(stage, "tar")
+      await fsp.mkdir(inner)
+      const tar = path.join(inner, `${archiveStem(archive)}.tar`)
+      await pack(tar, "tar", files)
+      await pack(target, format, [tar])
+      await fsp.rm(inner, { recursive: true })
+    }
+    const made = await fsp.readdir(stage)
+    if (made.some((n) => fs.existsSync(path.join(dir, n)))) throw new EngineError("EXISTS", "같은 이름의 압축 파일이 이미 있습니다.")
+    for (const n of made) await fsp.rename(path.join(stage, n), path.join(dir, n))
+    return made.includes(path.basename(archive)) ? archive : path.join(dir, made.sort()[0])
+  })
 }
 
 // Puts a changed copy of one file back in its place in the archive.
@@ -435,7 +555,7 @@ async function replaceItem({ archive, item, file, format, password }, ctx = {}) 
     await fsp.copyFile(file, copy).catch((e) => {
       throw ["EBUSY", "EPERM", "EACCES"].includes(e.code) ? new EngineError("BUSY", "다른 프로그램이 파일을 쓰고 있습니다. 그 프로그램에서 파일을 닫은 뒤 다시 저장해 주세요.") : e
     })
-    await add({ archive, files: [item], format, password, cwd: stage }, ctx)
+    await add({ archive, files: [item], format, password, cwd: stage, replace: true }, ctx)
   } finally {
     await fsp.rm(stage, { recursive: true, force: true })
   }
@@ -471,7 +591,7 @@ async function rename({ archive, item, name, password }, ctx = {}) {
   if (archive) {
     const { entries } = await openArchive(archive, password)
     if (entries.some((e) => e.path.toLowerCase() === target.toLowerCase() && e.path !== item)) throw new EngineError("CONFLICT", "같은 이름이 이미 있습니다.")
-    await run(["rn", "-spd", "--", archive, item, target], { password, ...ctx })
+    await change(archive, (stage) => run(["rn", "-spd", EXACT, stage, "--", archive, item, target], { password, ...ctx }))
   } else {
     if (fs.existsSync(target) && target.toLowerCase() !== item.toLowerCase()) throw new EngineError("CONFLICT", "같은 이름이 이미 있습니다.")
     await fsp.rename(item, target)
@@ -487,7 +607,7 @@ async function makeFolder({ dir, name }) {
 
 async function remove({ archive, items, password }, ctx = {}) {
   if (!items?.length) throw new EngineError("BAD_REQUEST", "삭제할 항목이 없습니다.")
-  await withListFile(items, (list) => run(["d", archive, "-spd", "-y", list], { password, ...ctx }))
+  await withListFile(items, (list) => change(archive, (stage) => run(["d", archive, "-spd", "-y", EXACT, stage, list], { password, ...ctx })))
 }
 
 async function test({ archive, password }, ctx = {}) {
@@ -517,12 +637,9 @@ const originOf = (file) => fsp.readFile(`${file}:Zone.Identifier`).catch(() => n
 // Saves the files of a damaged ZIP that are still whole into a new ZIP next to it.
 async function repair({ archive }, ctx = {}) {
   const { dir, name } = path.parse(archive)
-  const stage = await fsp.mkdtemp(path.join(dir, ".dotori-")).catch(() => {
-    throw new EngineError("ACCESS", "이 위치에 파일을 만들 권한이 없습니다. 압축 파일을 다른 폴더로 옮긴 뒤 다시 해 주세요.")
-  })
-  try {
+  return withStage(dir, async (stage) => {
     const copy = path.join(stage, "repaired.zip")
-    const { files, lost } = await rebuildZip(archive, copy, ctx).catch((e) => {
+    const { files, lost, complete } = await rebuildZip(archive, copy, ctx).catch((e) => {
       throw ctx.signal?.aborted ? new EngineError("CANCELLED", "작업을 취소했습니다.") : e.code === "ENOSPC" ? new EngineError("NO_SPACE", "디스크 공간이 부족합니다.") : e
     })
     let saved = files.filter((f) => !f.folder).length
@@ -531,7 +648,7 @@ async function repair({ archive }, ctx = {}) {
     const doubtful = files.some((f) => !f.checked && !f.locked) ? (await openArchive(copy)).entries.filter((_, i) => !files[i].checked && !files[i].locked) : []
     for (const { path: item } of doubtful) {
       try {
-        await withListFile([item], (list) => run(["t", copy, "-y", "-spd", list], { signal: ctx.signal }))
+        await withListFile([item], (list) => run(["t", copy, "-y", "-spd", EXACT, list], { signal: ctx.signal }))
       } catch (e) {
         if (e.code === "CANCELLED") throw e
         await remove({ archive: copy, items: [item] }, ctx)
@@ -541,14 +658,13 @@ async function repair({ archive }, ctx = {}) {
     }
     if (!saved) throw new EngineError("DAMAGED", "살릴 수 있는 파일을 찾지 못했습니다.")
     const origin = await originOf(archive)
-    if (origin) await fsp.writeFile(`${copy}:Zone.Identifier`, origin)
+    // Some USB drives cannot hold it.
+    if (origin) await fsp.writeFile(`${copy}:Zone.Identifier`, origin).catch(() => {})
     let target = path.join(dir, `${name} (복구됨).zip`)
     if (fs.existsSync(target)) target = await freeName(target)
     await fsp.rename(copy, target)
-    return { archive: target, saved, lost, locked: files.filter((f) => f.locked).length }
-  } finally {
-    await fsp.rm(stage, { recursive: true, force: true })
-  }
+    return { archive: target, saved, lost, locked: files.filter((f) => f.locked).length, complete }
+  })
 }
 
 async function transferFiles({ files, dest, overwrite = "rename", move = false }, ctx = {}) {
@@ -594,4 +710,4 @@ async function listDir(dir) {
   return rows.filter((r) => r && r.name.toLowerCase() !== "desktop.ini")
 }
 
-module.exports = { EngineError, joined, locateEngine, engineInfo, partsOf, setCodepage, openArchive, readItem, extract, add, replaceItem, remove, test, matchPassword, repair, hash, rename, makeFolder, transferFiles, listDir, isInside }
+module.exports = { EngineError, joined, locateEngine, engineInfo, partsOf, isPart, firstPart, setCodepage, openArchive, readItem, extract, add, replaceItem, remove, test, matchPassword, repair, hash, rename, makeFolder, transferFiles, listDir, isInside }

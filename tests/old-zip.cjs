@@ -1,14 +1,17 @@
 // Writes a ZIP the way old programs did: names as plain bytes, with nothing saying how they are written.
+// A name given as text is marked as Unicode. Either way it goes in unchanged, also when no other program would write it.
 const zlib = require("node:zlib")
 
 module.exports = function oldZip(files) {
   const parts = []
   const index = []
   let at = 0
-  for (const [name, text] of files) {
+  for (const [given, text] of files) {
+    const name = Buffer.from(given)
     const data = Buffer.from(text)
     const common = Buffer.alloc(26)
     common.writeUInt16LE(20, 0)
+    if (typeof given === "string") common.writeUInt16LE(0x800, 2)
     common.writeUInt16LE(0x5a21, 8)
     common.writeUInt32LE(zlib.crc32(data), 10)
     common.writeUInt32LE(data.length, 14)

@@ -28,7 +28,8 @@ export type Archive = {
 }
 export type Preview = { kind: "image"; url: string } | { kind: "text"; text: string }
 export type ShellTask = { action: "here" | "folder" | "pack"; files: string[] }
-export type Edited = { id: string; name: string; archive: string }
+// elsewhere: the changes cannot go back into the archive, only into a file of their own.
+export type Edited = { id: string; name: string; archive: string; elsewhere: boolean }
 
 export type DiskItem = { path: string; name: string; folder: boolean; size: number | null; modified: string | null; created: string | null }
 export type Engine = {
@@ -40,7 +41,8 @@ export type Engine = {
 }
 export type HashRow = { name: string; size: number; values: Record<string, string> }
 export type SavedPassword = { id: string; name: string }
-export type Repaired = { archive: string; saved: number; lost: string[]; locked: number }
+// complete: the list of files in the ZIP was whole, so nothing can be missing without being named in lost.
+export type Repaired = { archive: string; saved: number; lost: string[]; locked: number; complete: boolean }
 export type Overwrite = "rename" | "overwrite" | "skip"
 
 type Calls = {
@@ -82,10 +84,12 @@ type Calls = {
       sfx?: boolean
       create?: boolean
       unique?: boolean
+      replace?: boolean
     },
     string,
   ]
   remove: [{ archive: string; items: string[]; password?: string }, void]
+  firstParts: [{ files: string[] }, string[]]
   test: [{ archive: string; password?: string }, void]
   repair: [{ archive: string }, Repaired]
   saveSettings: [Settings, void]
@@ -140,4 +144,6 @@ export async function call<K extends keyof Calls>(name: K, payload: Calls[K][0],
   return (result.json === undefined ? undefined : JSON.parse(result.json)) as Calls[K][1]
 }
 
+// CANCELLED: the user stopped a job. DISMISSED: the user closed the question for a password.
+export const isStopped = (e: unknown, ...codes: ("CANCELLED" | "DISMISSED")[]) => e instanceof ApiError && (codes as string[]).includes(e.code)
 export const messageOf = (e: unknown) => (e instanceof Error ? e.message : "알 수 없는 오류가 났습니다.")

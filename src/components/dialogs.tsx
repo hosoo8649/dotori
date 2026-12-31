@@ -22,8 +22,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { ApiError, call, messageOf, type Archive, type Edited, type Engine, type HashRow, type Overwrite, type Preview, type Repaired, type SavedPassword } from "@/lib/api"
-import { baseName, formatDate, formatSize, joinPath, savedPercent, type Row } from "@/lib/files"
+import { call, isStopped, messageOf, type Archive, type Edited, type Engine, type HashRow, type Overwrite, type Preview, type Repaired, type SavedPassword } from "@/lib/api"
+import { baseName, endingOf, formatDate, formatSize, joinPath, savedPercent, type Row } from "@/lib/files"
 import type { Settings } from "@/lib/settings"
 
 type Base = { onClose: () => void }
@@ -246,7 +246,8 @@ export type CompressChoice = {
 }
 export type CompressExtra = {
   // Set when every file gets an archive of its own. A folder can need another ending than a file.
-  each?: { dest: string; file: string; folder: string }
+  // whole: the ending of the file itself has to stay in the name, because the format does not remember it.
+  each?: { dest: string; file: string; folder: string; whole: boolean }
   remember: boolean
 }
 
@@ -284,7 +285,10 @@ export function CompressDialog({
   const lockable = format === "zip" || format === "7z"
   const asExe = sfx && format === "7z"
   const ending = (tar: boolean) => (asExe ? "exe" : `${single && tar ? "tar." : ""}${FORMATS[format].ext}`)
-  const ext = ending(needsTar)
+  // Such a format gives the file back under the name of the archive, so report.docx has to become report.docx.xz.
+  const whole = Boolean(single)
+  const own = whole && !needsTar ? endingOf(baseName(files[0])).slice(1) : ""
+  const ext = own ? `${own}.${ending(false)}` : ending(needsTar)
   // Programs do not agree on how to read other letters in a ZIP password.
   const badPassword = format === "zip" && /[^\x20-\x7e]/.test(password)
   const valid = (each || (name.trim() !== "" && !/[\\/:*?"<>|]/.test(name))) && dest.trim() !== "" && !badPassword
@@ -307,7 +311,7 @@ export function CompressDialog({
             volume: volume === "none" ? undefined : volume,
             sfx: asExe,
           },
-          { each: each ? { dest: dest.trim(), file: ending(false), folder: ending(true) } : undefined, remember: locking && remember }
+          { each: each ? { dest: dest.trim(), file: ending(false), folder: ending(true), whole } : undefined, remember: locking && remember }
         )
       }
       onClose={onClose}
@@ -460,11 +464,12 @@ export function RepairedDialog({ result, onOpen, onClose }: Base & { result: Rep
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{result.lost.length ? "일부 파일을 살렸습니다" : "모든 파일을 살렸습니다"}</DialogTitle>
+          <DialogTitle>{result.lost.length ? "일부 파일을 살렸습니다" : result.complete ? "모든 파일을 살렸습니다" : "남아 있는 파일을 살렸습니다"}</DialogTitle>
           <DialogDescription className="break-all">
             {`파일 ${result.saved.toLocaleString("ko")}개를 "${baseName(result.archive)}"에 담았습니다. 원래 파일은 그대로 있습니다.`}
           </DialogDescription>
         </DialogHeader>
+        {!result.complete && <p className="text-sm text-muted-foreground">압축 파일의 끝부분에 있는 파일 목록이 없어졌습니다. 여기에 나오지 않는 파일이 더 있었을 수 있습니다.</p>}
         {result.locked > 0 && <p className="text-sm text-muted-foreground">{`암호가 걸린 파일 ${result.locked}개는 온전한지 확인하지 못했습니다. 풀어서 확인해 주세요.`}</p>}
         {result.lost.length > 0 && (
           <div className="grid gap-2">
@@ -531,6 +536,25 @@ export function DeleteDialog({ rows, permanent, onConfirm, onClose }: Base & { r
   )
 }
 
+export function ReplaceDialog({ what, archive, onConfirm, onClose }: Base & { what: string; archive: string; onConfirm: () => void }) {
+  return (
+    <AlertDialog open onOpenChange={(open) => !open && onClose()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>압축 파일에 있는 파일을 바꿀까요?</AlertDialogTitle>
+          <AlertDialogDescription className="break-all">{`${baseName(archive)}에 같은 이름의 파일이 있습니다: ${what}. 추가하면 압축 파일에 있던 내용은 없어지고, 되돌릴 수 없습니다.`}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>취소</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={onConfirm}>
+            바꾸기
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
+
 export function SaveBackDialog({ item, onAnswer }: { item: Edited; onAnswer: (save: boolean) => void }) {
   return (
     <AlertDialog open>
@@ -538,12 +562,14 @@ export function SaveBackDialog({ item, onAnswer }: { item: Edited; onAnswer: (sa
         <AlertDialogHeader>
           <AlertDialogTitle>바뀐 내용을 저장할까요?</AlertDialogTitle>
           <AlertDialogDescription className="break-all">
-            {`"${item.name}" 파일이 바뀌었습니다. ${baseName(item.archive)} 안의 파일을 바뀐 내용으로 바꿉니다.`}
+            {item.elsewhere
+              ? `"${item.name}" 파일이 바뀌었습니다. ${baseName(item.archive)}에는 다시 넣을 수 없어서 다른 곳에 저장합니다. 저장하지 않으면 바뀐 내용은 없어집니다.`
+              : `"${item.name}" 파일이 바뀌었습니다. ${baseName(item.archive)} 안의 파일을 바뀐 내용으로 바꿉니다.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel onClick={() => onAnswer(false)}>저장 안 함</AlertDialogCancel>
-          <AlertDialogAction onClick={() => onAnswer(true)}>저장</AlertDialogAction>
+          <AlertDialogAction onClick={() => onAnswer(true)}>{item.elsewhere ? "저장할 곳 고르기" : "저장"}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
@@ -562,7 +588,7 @@ export function PreviewDialog({ rows, start, load, onClose }: Base & { rows: Row
       (data) => current && setShown({ row, data }),
       (e) => {
         if (!current) return
-        if (e instanceof ApiError && e.code === "CANCELLED") onClose()
+        if (isStopped(e, "CANCELLED", "DISMISSED")) onClose()
         else setShown({ row, error: messageOf(e) })
       }
     )

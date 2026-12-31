@@ -1,7 +1,7 @@
 {
   "name": "dotori",
   "productName": "도토리",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "쉽고 깔끔한 윈도우용 한국어 압축 프로그램",
   "private": true,
   "type": "module",

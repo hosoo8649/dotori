@@ -28,7 +28,9 @@ class Source {
   }
   async read(at, length) {
     this.signal?.throwIfAborted()
-    length = Math.max(0, Math.min(length, this.size - at))
+    length = Math.min(length, this.size - at)
+    // Damaged numbers can point anywhere.
+    if (!(at >= 0 && length > 0)) return Buffer.alloc(0)
     if (at < this.at || at + length > this.at + this.buffer.length) {
       const wanted = Math.min(Math.max(length, 256 * 1024), this.size - at)
       const { buffer, bytesRead } = await this.handle.read(Buffer.allocUnsafe(wanted), 0, wanted, at)
@@ -111,22 +113,26 @@ async function readCentral(src, at) {
 }
 
 // The list of files at the end of the ZIP. It is trusted only when it is complete, and is a hint otherwise.
+// Only a list that lies where the ZIP says it does is surely its own. Any other can belong to a ZIP inside this one.
 async function findCentral(src) {
   const from = Math.max(0, src.size - 65557)
   const tail = Buffer.from(await src.read(from, 65557))
   const at = tail.lastIndexOf(signature(END))
   if (at >= 0 && at + 22 <= tail.length) {
     const count = tail.readUInt16LE(at + 10)
-    for (const start of [tail.readUInt32LE(at + 16), from + at - tail.readUInt32LE(at + 12)]) {
+    const stated = tail.readUInt32LE(at + 16)
+    for (const start of [stated, from + at - tail.readUInt32LE(at + 12)]) {
       const list = start >= 0 && start < src.size ? await readCentral(src, start) : []
-      if (list.length) return { list, trusted: (list.length & 0xffff) === count }
+      if (list.length) return { list, start, trusted: (list.length & 0xffff) === count, own: start === stated }
     }
   }
   const near = await src.find(signature(CENTRAL), Math.max(0, src.size - 32 * CHUNK))
-  return { list: near < 0 ? [] : await readCentral(src, near), trusted: false }
+  return near < 0 ? NO_LIST : { list: await readCentral(src, near), start: near, trusted: false, own: false }
 }
+const NO_LIST = { list: [], start: -1, trusted: false, own: false }
 
 // Unpacks without keeping the result. Tells how long the packed data really was, or null when it is broken.
+// cut means that nothing was wrong with it until the file ended.
 async function inflate(src, start, end) {
   const z = zlib.createInflateRaw()
   const got = { csize: 0, usize: 0, crc: 0 }
@@ -152,9 +158,9 @@ async function inflate(src, start, end) {
     z.end()
     await done
     return got
-  } catch {
+  } catch (e) {
     src.signal?.throwIfAborted()
-    return null
+    return e.code === "Z_BUF_ERROR" && end === src.size ? { cut: true } : null
   } finally {
     z.destroy()
   }
@@ -182,12 +188,12 @@ async function findSizes(src, start) {
   return null
 }
 
-// The real sizes of a file whose data is whole, or null. Files that are locked or packed in a rarer way are "unchecked".
+// The real sizes of a file whose data is whole, or null, or cut. Files that are locked or packed in a rarer way are "unchecked".
 async function examine(src, record) {
   const locked = record.flags & LOCKED
   if (record.method === 8 && !locked) {
     const got = (record.sized && (await inflate(src, record.start, Math.min(src.size, record.start + record.csize)))) || (await inflate(src, record.start, src.size))
-    if (!got) return null
+    if (!got || got.cut) return got
     if (record.sized && got.crc === record.crc) return { ...got, checked: true }
     const after = await src.read(record.start + got.csize, 8)
     const stated = [0, 4].some((i) => after.length >= i + 4 && after.readUInt32LE(i) === got.crc)
@@ -209,8 +215,8 @@ function nameOf(r) {
 }
 const isClean = (r) => !/[\x00-\x1f<>:"|?*\ufffd]/.test(nameOf(r))
 
-async function collect(src, onProgress) {
-  const central = await findCentral(src)
+async function collect(src, onProgress, central) {
+  central ??= await findCentral(src)
   const key = (r) => r.name.toString("latin1")
   const byOffset = new Map(central.list.map((r) => [r.offset, r]))
   const byName = new Map(central.list.map((r) => [key(r), r]))
@@ -235,19 +241,35 @@ async function collect(src, onProgress) {
       continue
     }
     const same = byOffset.get(at)
-    const listed = same && (key(same) === key(record) || same.crc === record.crc) ? same : byName.get(key(record))
+    const mine = same && (key(same) === key(record) || same.crc === record.crc)
+    let listed = mine ? same : byName.get(key(record))
     let sizes = await examine(src, record)
+    const cut = Boolean(sizes?.cut)
+    if (cut) sizes = null
     if (!sizes && listed) sizes = await examine(src, { ...record, crc: listed.crc, csize: listed.csize, usize: listed.usize, sized: true })
+    if (sizes?.cut) sizes = null
+    const reach = sizes ? record.start + sizes.csize : record.sized ? record.start + record.csize : cut ? Infinity : 0
+    // The list lies within this file and does not name it, so it belongs to a ZIP inside this one.
+    if (!central.own && !mine && central.start > at && central.start < reach) return collect(src, onProgress, NO_LIST)
     if (sizes) {
+      // The same name with other contents is an older copy, or a file of a ZIP inside this one.
+      if (listed && listed.offset !== at && listed.crc !== sizes.crc) listed = undefined
       // Not in a complete list means that the file was deleted from the ZIP.
       if (listed || !central.trusted) keep(record, listed, sizes)
-      at = await next(record.start + sizes.csize)
+      at = await next(reach)
       continue
     }
     bad.set(key(record), record)
+    // The ZIP was cut off within this file. What still looks like a file after this point is only part of its contents.
+    if (!central.list.length && reach > src.size) break
     // Jumps over the broken file when its end is clear, so that a ZIP inside it is not taken for part of this one.
     const end = record.start + (listed?.csize ?? record.csize)
-    at = await next(end > record.start && end < src.size && (await src.read(end, 2)).toString() === "PK" ? end : at + 4)
+    if (end > record.start && end < src.size && (await src.read(end, 2)).toString() === "PK") at = await next(end)
+    else {
+      const inner = (await src.read(record.start, 16)).includes(signature(LOCAL)) ? await src.find(signature(END), record.start) : -1
+      const after = inner < 0 ? -1 : await next(inner)
+      at = after < 0 ? await next(at + 4) : after
+    }
   }
   if (central.trusted) {
     // The small header in front of a file can be the broken part. The list knows the same things.
@@ -268,6 +290,8 @@ async function collect(src, onProgress) {
   }
   return {
     files: [...found.values()].sort((a, b) => a.offset - b.offset),
+    // Without a complete list nobody knows which files are missing altogether.
+    complete: central.trusted,
     lost: [...bad].filter(([k, r]) => !found.has(k) && r.name.at(-1) !== 47).map(([, r]) => nameOf(r)),
   }
 }
@@ -373,9 +397,9 @@ module.exports = async function rebuildZip(archive, target, { signal, onProgress
   const handle = await fsp.open(archive, "r")
   try {
     const src = new Source(handle, (await handle.stat()).size, signal)
-    const { files, lost } = await collect(src, onProgress)
+    const { files, lost, complete } = await collect(src, onProgress)
     if (files.length) await write(src, files, target, onProgress)
-    return { files: files.map((f) => ({ checked: f.checked, locked: Boolean(f.flags & LOCKED), folder: f.name.at(-1) === 47 })), lost }
+    return { files: files.map((f) => ({ checked: f.checked, locked: Boolean(f.flags & LOCKED), folder: f.name.at(-1) === 47 })), lost, complete }
   } finally {
     await handle.close()
   }
