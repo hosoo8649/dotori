@@ -35,6 +35,7 @@ for (const file of ["7z.exe", "7z.dll", "7z.sfx", "License.txt"]) {
   fs.mkdirSync(path.join(out, "resources", "7-zip"), { recursive: true })
   fs.copyFileSync(path.join(sevenZip, file), path.join(out, "resources", "7-zip", file))
 }
+fs.copyFileSync(path.join(root, "electron", "alzip", "LICENSE.txt"), path.join(out, "resources", "alzip-license.txt"))
 // Explorer shows this for .zip files. It cannot read icons inside app.asar.
 fs.copyFileSync(path.join(root, "public", "zip-file.ico"), path.join(out, "resources", "zip-file.ico"))
 // Only WebGPU and WebGL need these 31 MB, and the app uses neither.

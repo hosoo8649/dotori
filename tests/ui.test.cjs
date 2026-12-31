@@ -421,6 +421,32 @@ test("throws the archive away after extracting, only when asked to", async () =>
   assert.deepEqual(await trashed(), fs.readdirSync(at("손상")).filter((n) => n.startsWith("나눔")).sort())
 })
 
+test("ALZip files: opened, unpacked with a password, and extracted from the Explorer menu", async () => {
+  fs.mkdirSync(at("알집"))
+  for (const n of ["normal.alz", "enc_aes256.egg", "deflate5.egg"]) fs.copyFileSync(path.join(__dirname, "samples", n), at("알집", n))
+  const names = async (n) => (await engine.openArchive(at("알집", n))).entries.filter((e) => !e.folder).map((e) => e.path)
+  await goTo(at("알집"))
+  await row("normal.alz").dblclick()
+  await page.getByRole("heading", { name: "normal.alz" }).waitFor()
+  await page.locator("tr[data-row]").first().waitFor()
+  await shot("20-alz")
+  // Nothing can be written into these.
+  assert.ok(await tool("삭제").isDisabled())
+  await goTo(at("알집", "enc_aes256.egg"))
+  await page.getByRole("heading", { name: "enc_aes256.egg" }).waitFor()
+  await tool("압축 풀기").click()
+  await dialog().getByLabel("저장할 위치").fill(at("알집", "암호"))
+  await dialog().getByRole("button", { name: "압축 풀기", exact: true }).click()
+  await dialog().getByLabel("암호", { exact: true }).fill("test1234")
+  await button("확인").click()
+  await toast("압축을 풀었습니다")
+  const wanted = await names("enc_aes256.egg")
+  const found = fs.readdirSync(at("알집", "암호"), { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
+  assert.equal(found.length, wanted.length)
+  await start("menu-profile", "--extract-folder", at("알집", "deflate5.egg"))
+  for (const n of await names("deflate5.egg")) assert.ok(fs.existsSync(at("알집", "deflate5", n)), n)
+})
+
 test("search in an archive reaches the folders below", async () => {
   await goTo(at("고객사례 pdf.zip"))
   await row("새 폴더").waitFor()

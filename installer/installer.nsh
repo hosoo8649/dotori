@@ -40,7 +40,33 @@
   !insertmacro ${MACRO} ".arj"
   !insertmacro ${MACRO} ".wim"
   !insertmacro ${MACRO} ".iso"
+  !insertmacro ${MACRO} ".alz"
+  !insertmacro ${MACRO} ".egg"
   !insertmacro ${MACRO} ".001"
+!macroend
+
+; Kinds besides .zip that can be given to the app under "연결 프로그램" and "기본 앱".
+!macro forEachOther MACRO
+  !insertmacro ${MACRO} ".7z"
+  !insertmacro ${MACRO} ".rar"
+  !insertmacro ${MACRO} ".alz"
+  !insertmacro ${MACRO} ".egg"
+!macroend
+
+!macro offer EXT
+  WriteRegStr HKCU "Software\Classes\Applications\Dotori.exe\SupportedTypes" "${EXT}" ""
+  WriteRegStr HKCU "Software\Classes\${EXT}\OpenWithProgids" "Dotori.archive" ""
+  WriteRegStr HKCU "Software\Dotori\Capabilities\FileAssociations" "${EXT}" "Dotori.archive"
+!macroend
+
+!macro withdraw EXT
+  DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "Dotori.archive"
+  DeleteRegKey /ifempty HKCU "Software\Classes\${EXT}\OpenWithProgids"
+  DeleteRegKey /ifempty HKCU "Software\Classes\${EXT}"
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\${EXT}\UserChoice" "ProgId"
+  ${if} $0 == "Dotori.archive"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\${EXT}\UserChoice"
+  ${endif}
 !macroend
 
 !macro customInstall
@@ -55,6 +81,12 @@
   WriteRegStr HKCU "Software\Classes\Dotori.zip\Application" "ApplicationName" "도토리"
   WriteRegStr HKCU "Software\Classes\Dotori.zip\Application" "ApplicationIcon" "$INSTDIR\Dotori.exe,0"
   WriteRegStr HKCU "Software\Classes\Dotori.zip\shell\open\command" "" '"$INSTDIR\Dotori.exe" "%1"'
+  WriteRegStr HKCU "Software\Classes\Dotori.archive" "" "압축 파일"
+  WriteRegStr HKCU "Software\Classes\Dotori.archive\DefaultIcon" "" "$INSTDIR\resources\zip-file.ico,0"
+  WriteRegStr HKCU "Software\Classes\Dotori.archive\Application" "ApplicationName" "도토리"
+  WriteRegStr HKCU "Software\Classes\Dotori.archive\Application" "ApplicationIcon" "$INSTDIR\Dotori.exe,0"
+  WriteRegStr HKCU "Software\Classes\Dotori.archive\shell\open\command" "" '"$INSTDIR\Dotori.exe" "%1"'
+  !insertmacro forEachOther offer
   WriteRegStr HKCU "Software\Classes\Applications\Dotori.exe" "FriendlyAppName" "도토리"
   WriteRegStr HKCU "Software\Classes\Applications\Dotori.exe\SupportedTypes" ".zip" ""
   WriteRegStr HKCU "Software\Classes\Applications\Dotori.exe\shell\open\command" "" '"$INSTDIR\Dotori.exe" "%1"'
@@ -82,6 +114,8 @@
     DeleteRegKey /ifempty HKCU "Software\Classes\AllFilesystemObjects\shell"
     DeleteRegKey /ifempty HKCU "Software\Classes\AllFilesystemObjects"
     Delete "$SENDTO\도토리로 압축하기.lnk"
+    !insertmacro forEachOther withdraw
+    DeleteRegKey HKCU "Software\Classes\Dotori.archive"
     DeleteRegKey HKCU "Software\Classes\Dotori.zip"
     DeleteRegKey HKCU "Software\Classes\Applications\Dotori.exe"
     DeleteRegKey HKCU "Software\Dotori"
