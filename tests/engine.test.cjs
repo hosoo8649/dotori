@@ -506,6 +506,7 @@ test("folders with long paths work like any other", async () => {
 })
 
 test("where not everything is allowed, an archive is never lost", async () => {
+  const extra = put(at("extra.txt"), "extra")
   // Everyone is refused one right on the folder itself: making files (WD), or making folders (AD).
   const refuse = async (right, job) => {
     const dir = at(`막힘-${right}`)
@@ -521,7 +522,6 @@ test("where not everything is allowed, an archive is never lost", async () => {
   }
   await refuse("WD", async (archive, dir) => {
     const before = fs.readFileSync(archive)
-    const extra = at("changed.txt")
     for (const job of [
       () => engine.remove({ archive, items: ["root.txt"] }),
       () => engine.rename({ archive, item: "root.txt", name: "다른 이름.txt" }),
@@ -536,9 +536,9 @@ test("where not everything is allowed, an archive is never lost", async () => {
   })
   await refuse("AD", async (archive, dir) => {
     await engine.remove({ archive, items: ["root.txt"] })
-    await engine.add({ archive, files: [at("changed.txt")], format: "zip" })
-    await engine.add({ archive: path.join(dir, "new.zip"), files: [at("changed.txt")], format: "zip", create: true })
+    await engine.add({ archive, files: [extra], format: "zip" })
+    await engine.add({ archive: path.join(dir, "new.zip"), files: [extra], format: "zip", create: true })
     assert.deepEqual(tree(dir), ["a.zip", "new.zip"])
-    assert.ok((await paths(archive)).includes("changed.txt"))
+    assert.ok((await paths(archive)).includes("extra.txt"))
   })
 })
