@@ -413,7 +413,10 @@ export default function App() {
       await refresh()
     } catch (e) {
       if (e instanceof ApiError && e.code === "TAKEN") setModal({ type: "replace", files, what: e.message })
-      else report(e)
+      else {
+        report(e)
+        if (e instanceof ApiError && e.code === "PARTLY") await refresh()
+      }
     }
   }
 
@@ -468,10 +471,17 @@ export default function App() {
     const names = files.map((f, i) => (folders[i] || whole ? baseName(f) : stem(baseName(f))))
     const shared = (name: string) => names.filter((n) => n.toLowerCase() === name.toLowerCase()).length > 1
     let made = ""
+    const failed: string[] = []
     for (const [i, file] of files.entries()) {
       const archive = joinPath(dest, `${shared(names[i]) ? baseName(file) : names[i]}.${folders[i] ? folderExt : fileExt}`)
-      made = await work(`${baseName(file)} 압축하는 중 (${i + 1}/${files.length})`, (id) => call("add", { ...c, archive, files: [file], create: true, unique: true }, id))
+      try {
+        made = await work(`${baseName(file)} 압축하는 중 (${i + 1}/${files.length})`, (id) => call("add", { ...c, archive, files: [file], create: true, unique: true }, id))
+      } catch (e) {
+        if (isStopped(e, "CANCELLED") || files.length === 1) throw e
+        failed.push(`${baseName(file)}: ${messageOf(e)}`)
+      }
     }
+    if (failed.length) throw new ApiError("SOME", `${files.length}개 중 ${failed.length}개에 문제가 있습니다. ${failed[0]}`)
     return made
   }
 
@@ -489,6 +499,8 @@ export default function App() {
       else {
         setModal(null)
         report(e)
+        // Part of the work may be done.
+        if (!inArchive) await refresh()
       }
     }
   }

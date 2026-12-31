@@ -542,3 +542,92 @@ test("where not everything is allowed, an archive is never lost", async () => {
     assert.ok((await paths(archive)).includes("extra.txt"))
   })
 })
+
+test("a file that arrives under the same name while an archive is made is left alone", async () => {
+  const dir = at("끼어들기")
+  const big = path.join(put(at("크다", "a.bin"), require("node:crypto").randomBytes(24e6)), "..")
+  fs.mkdirSync(dir)
+  const jobs = [
+    ["a.zip", "a.zip.001", { format: "zip", level: 0, volume: "5m" }],
+    ["b.zip", "b.zip.002", { format: "zip", level: 0, volume: "5m" }],
+    ["c.tar.gz", "c.tar.gz", { format: "gzip", level: 1 }],
+    ["d.exe", "d.7z.002", { format: "7z", level: 0, volume: "5m", sfx: true }],
+  ]
+  for (const stop of [true, false])
+    for (const [name, foreign, options] of jobs) {
+      const ctl = new AbortController()
+      let there = false
+      const job = engine.add({ archive: path.join(dir, name), files: [big], create: true, ...options }, { signal: ctl.signal, onProgress: () => {
+        if (!there) fs.writeFileSync(path.join(dir, foreign), "someone else's")
+        there = true
+        if (stop) ctl.abort()
+      } })
+      const made = await job.catch((e) => e.code)
+      assert.ok(there, name)
+      assert.equal(read("끼어들기", foreign), "someone else's", `${name} ${stop}`)
+      if (stop) assert.deepEqual([made, tree(dir)], ["CANCELLED", [foreign]])
+      else {
+        assert.match(path.basename(made), /^[a-d]_1\.|^[a-d]\.tar_1\./)
+        if (name !== "d.exe") await engine.test({ archive: made })
+      }
+      for (const n of fs.readdirSync(dir)) fs.rmSync(path.join(dir, n))
+    }
+  // Letters that mean something to a program are nothing special in a name.
+  assert.equal(await engine.add({ archive: path.join(dir, "값 $& $1.zip"), files: [at("extra-name.txt")].map((f) => put(f, "x")), format: "zip", create: true }), path.join(dir, "값 $& $1.zip"))
+  assert.deepEqual(tree(dir), ["값 $& $1.zip"])
+})
+
+test("a file that cannot be read is named, and the others are packed", async () => {
+  const dir = at("못 읽음")
+  for (const n of ["가.txt", "나.txt", "잠긴 파일.txt"]) put(path.join(dir, "src", n), n)
+  const locked = path.join(dir, "src", "잠긴 파일.txt")
+  const partly = (e) => e.code === "PARTLY" && e.message.includes("잠긴 파일.txt")
+  execFileSync("icacls", [locked, "/deny", "*S-1-1-0:(RD)"])
+  try {
+    for (const [name, format] of [["a.zip", "zip"], ["a.tar.gz", "gzip"]]) await assert.rejects(engine.add({ archive: path.join(dir, name), files: [path.join(dir, "src")], format, create: true }), partly)
+    assert.deepEqual((await paths(path.join(dir, "a.zip"))).filter((p) => p.endsWith(".txt")).sort(), ["src\\가.txt", "src\\나.txt"])
+    await assert.rejects(engine.add({ archive: path.join(dir, "a.zip"), files: [locked, path.join(dir, "src", "가.txt")], format: "zip" }), partly)
+    assert.ok((await paths(path.join(dir, "a.zip"))).includes("가.txt"))
+    await assert.rejects(engine.add({ archive: path.join(dir, "none.zip"), files: [locked], format: "zip", create: true }), partly)
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["a.tar.gz", "a.zip", "src"])
+  } finally {
+    execFileSync("icacls", [locked, "/remove:d", "*S-1-1-0"])
+  }
+})
+
+test("two changes to one archive at the same time are made one after the other", async () => {
+  const archive = put(at("동시", "a.zip"), oldZip(Array.from({ length: 12 }, (_, i) => [`${i}.txt`, "x".repeat(2000)])))
+  await Promise.all(Array.from({ length: 10 }, (_, i) => engine.remove({ archive: i % 2 ? archive : archive.toUpperCase(), items: [`${i}.txt`] })))
+  assert.deepEqual([await paths(archive), fs.readdirSync(at("동시"))], [["10.txt", "11.txt"], ["a.zip"]])
+  await Promise.allSettled([engine.remove({ archive: at("동시", "none.zip"), items: ["a"] }), engine.remove({ archive, items: ["10.txt"] })])
+  assert.deepEqual(await paths(archive), ["11.txt"])
+})
+
+test("every file keeps its own name and contents next to names that Windows takes for the same", async () => {
+  // README is updated later on, and readme is a file of its own.
+  for (const [n, text] of [["README", "old"], ["readme", "small"], ["README", "new"]]) {
+    put(at("again", n), text)
+    execFileSync("C:/Windows/System32/tar.exe", [fs.existsSync(at("again.tar")) ? "-rf" : "-cf", at("again.tar"), "-C", at("again"), n])
+    fs.rmSync(at("again", n))
+  }
+  for (const overwrite of ["rename", "overwrite", "skip"]) {
+    const dir = `again-${overwrite}`
+    await engine.extract({ archive: at("again.tar"), dest: at(dir), overwrite })
+    assert.deepEqual([read(dir, "README"), tree(at(dir)).map((f) => read(dir, f)).sort()], ["new", ["new", "small"]])
+  }
+  const archive = put(at("real.zip"), oldZip([["d/README", "BIG"], ["d/readme", "small"], ["d/readme_1", "real"], ["d/con.txt", "device"], ["d/a.txt", "1"]]))
+  for (const [i, job] of [{}, { items: ["d"] }, { items: ["d\\README", "d\\readme", "d\\readme_1", "d\\con.txt", "d\\a.txt"], base: "d" }].entries())
+    for (const overwrite of ["overwrite", "skip"]) {
+      const dest = at(`real-${i}-${overwrite}`)
+      const inner = job.base ? dest : path.join(dest, "d")
+      await engine.extract({ archive, dest, overwrite, ...job })
+      const texts = () => fs.readdirSync(inner).map((n) => fs.readFileSync(path.join(inner, n), "utf8")).sort()
+      assert.equal(fs.readFileSync(path.join(inner, "readme_1"), "utf8"), "real")
+      assert.deepEqual(texts(), ["1", "BIG", "device", "real", "small"])
+      // Again: only the file that has no name of its own on this disk may come a second time.
+      await engine.extract({ archive, dest, overwrite, ...job })
+      assert.deepEqual(texts().filter((t) => t !== "small"), ["1", "BIG", "device", "real"])
+    }
+  await engine.extract({ archive, items: ["d\\readme"], base: "d", dest: at("real-one"), overwrite: "overwrite" })
+  assert.deepEqual([tree(at("real-one")), read("real-one", "readme")], [["readme"], "small"])
+})

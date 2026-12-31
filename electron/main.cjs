@@ -72,6 +72,7 @@ function isNews(action, file) {
   const group = lately.get(key)
   if (engine.isPart(file) && group && !group.parts.has(file) && Date.now() - group.since < 10000) {
     group.parts.add(file)
+    group.since = Date.now()
     return false
   }
   lately.set(key, { since: Date.now(), parts: new Set([file]) })
