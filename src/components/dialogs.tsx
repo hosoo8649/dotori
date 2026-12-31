@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
-import { CheckIcon, CopyIcon, EyeIcon, EyeOffIcon, FolderOpenIcon, MonitorIcon, MoonIcon, SunIcon } from "lucide-react"
+import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, EyeIcon, EyeOffIcon, FolderOpenIcon, MonitorIcon, MoonIcon, SunIcon } from "lucide-react"
 import { toast } from "sonner"
 import { RowIcon } from "@/components/file-table"
 import {
@@ -21,7 +21,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { call, messageOf, type Archive, type Engine, type HashRow, type Overwrite } from "@/lib/api"
+import { ApiError, call, messageOf, type Archive, type Edited, type Engine, type HashRow, type Overwrite, type Preview } from "@/lib/api"
 import { baseName, formatDate, formatSize, joinPath, savedPercent, type Row } from "@/lib/files"
 import type { Settings } from "@/lib/settings"
 
@@ -364,6 +364,109 @@ export function DeleteDialog({ rows, permanent, onConfirm, onClose }: Base & { r
   )
 }
 
+export function SaveBackDialog({ item, onAnswer }: { item: Edited; onAnswer: (save: boolean) => void }) {
+  return (
+    <AlertDialog open>
+      <AlertDialogContent onEscapeKeyDown={(e) => e.preventDefault()}>
+        <AlertDialogHeader>
+          <AlertDialogTitle>바뀐 내용을 저장할까요?</AlertDialogTitle>
+          <AlertDialogDescription className="break-all">
+            {`"${item.name}" 파일이 바뀌었습니다. ${baseName(item.archive)} 안의 파일을 바뀐 내용으로 바꿉니다.`}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel onClick={() => onAnswer(false)}>저장 안 함</AlertDialogCancel>
+          <AlertDialogAction onClick={() => onAnswer(true)}>저장</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
+
+export function PreviewDialog({ rows, start, load, onClose }: Base & { rows: Row[]; start: number; load: (row: Row, id: string) => Promise<Preview> }) {
+  const [at, setAt] = useState(start)
+  const [shown, setShown] = useState<{ row: Row; data?: Preview; error?: string } | null>(null)
+  const row = rows[at]
+
+  useEffect(() => {
+    const id = crypto.randomUUID()
+    let current = true
+    load(row, id).then(
+      (data) => current && setShown({ row, data }),
+      (e) => {
+        if (!current) return
+        if (e instanceof ApiError && e.code === "CANCELLED") onClose()
+        else setShown({ row, error: messageOf(e) })
+      }
+    )
+    return () => {
+      current = false
+      window.sevenZip.cancel(id)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [row])
+
+  const move = (by: number) => rows[at + by] && setAt(at + by)
+  const ready = shown?.row === row ? shown : null
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent
+        className="grid-cols-[minmax(0,1fr)] sm:max-w-3xl"
+        aria-describedby={undefined}
+        onKeyDown={(e) => {
+          const keys: Record<string, () => void> = { ArrowLeft: () => move(-1), ArrowRight: () => move(1), " ": onClose }
+          if (!keys[e.key]) return
+          e.preventDefault()
+          keys[e.key]()
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2.5 pr-6">
+            <RowIcon row={row} className="size-5" />
+            <span className="truncate">{row.name}</span>
+          </DialogTitle>
+        </DialogHeader>
+        <div className="relative grid h-[58vh] place-items-center overflow-hidden rounded-lg border bg-muted/40">
+          {!ready ? (
+            <Skeleton className="size-24" />
+          ) : ready.error ? (
+            <p role="alert" className="px-6 text-center text-sm text-muted-foreground">
+              {ready.error}
+            </p>
+          ) : ready.data?.kind === "image" ? (
+            <img
+              src={ready.data.url}
+              alt={row.name}
+              className="absolute inset-0 size-full object-scale-down p-3"
+              onError={() => setShown({ row, error: "이 이미지는 미리 볼 수 없습니다." })}
+            />
+          ) : (
+            <pre tabIndex={0} className="absolute inset-0 overflow-auto p-4 font-sans text-sm leading-relaxed break-words whitespace-pre-wrap outline-none select-text">
+              {ready.data?.text}
+            </pre>
+          )}
+        </div>
+        <div className="flex items-center justify-between text-xs text-muted-foreground">
+          <span>{formatSize(row.size)}</span>
+          {rows.length > 1 && (
+            <div className="flex items-center gap-1">
+              <Button variant="ghost" size="icon-sm" aria-label="이전 파일" disabled={at === 0} onClick={() => move(-1)}>
+                <ChevronLeftIcon />
+              </Button>
+              <span>
+                {at + 1} / {rows.length}
+              </span>
+              <Button variant="ghost" size="icon-sm" aria-label="다음 파일" disabled={at === rows.length - 1} onClick={() => move(1)}>
+                <ChevronRightIcon />
+              </Button>
+            </div>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function Details({ items }: { items: [string, ReactNode][] }) {
   return (
     <dl className="grid grid-cols-[7rem_1fr] gap-x-4 gap-y-2.5 text-sm select-text">
@@ -534,7 +637,9 @@ export function SettingsDialog({
         <p className="border-t pt-4 text-xs text-muted-foreground">
           {engine
             ? `압축 엔진: ${engine.name} ${engine.version} · 형식 ${engine.formats.length}개 · 해시 ${engine.hashers.length}개`
-            : "압축 엔진을 찾지 못했습니다. 7-Zip을 설치해 주세요."}
+            : "압축 엔진을 찾지 못했습니다. 도토리를 다시 설치해 주세요."}
+          <br />
+          도토리는 GNU LGPL 라이선스의 7-Zip(7-zip.org)을 사용합니다.
         </p>
       </DialogContent>
     </Dialog>

@@ -29,6 +29,14 @@ const out = path.join(root, "release", "Dotori-win32-x64")
 fs.rmSync(out, { recursive: true, force: true })
 fs.renameSync(built, out)
 for (const file of fs.readdirSync(path.join(out, "locales"))) if (!/^(ko|en-US)\.pak$/.test(file)) fs.rmSync(path.join(out, "locales", file))
+// The engine, taken unchanged from the 7-Zip installed on this PC, together with its license.
+const sevenZip = path.join(process.env.ProgramFiles, "7-Zip")
+for (const file of ["7z.exe", "7z.dll", "7z.sfx", "License.txt"]) {
+  fs.mkdirSync(path.join(out, "resources", "7-zip"), { recursive: true })
+  fs.copyFileSync(path.join(sevenZip, file), path.join(out, "resources", "7-zip", file))
+}
+// Explorer shows this for .zip files. It cannot read icons inside app.asar.
+fs.copyFileSync(path.join(root, "public", "zip-file.ico"), path.join(out, "resources", "zip-file.ico"))
 // Only WebGPU needs this 25 MB file, and the app does not use WebGPU.
 fs.rmSync(path.join(out, "dxcompiler.dll"), { force: true })
 fs.rmSync(stage, { recursive: true, force: true })

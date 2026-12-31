@@ -16,7 +16,8 @@ class EngineError extends Error {
   }
 }
 
-// NanaZip's console engine takes the same commands as 7z.exe and adds formats and hashes, so it is used when present.
+// The installed app brings its own 7z.exe. NanaZip's console engine takes the same commands and adds formats and hashes,
+// so it is used when present. A 7-Zip installed on the PC is the last choice, and the one used during development.
 function locateEngine() {
   const nana = ["NanaZip.Universal.Console.exe", "NanaZipC.exe"]
   const alias = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Microsoft", "WindowsApps", "NanaZipC.exe")
@@ -25,6 +26,7 @@ function locateEngine() {
     process.env.DOTORI_ENGINE,
     ...nana.map((exe) => path.join(__dirname, "..", "engine", exe)),
     alias,
+    process.resourcesPath && path.join(process.resourcesPath, "7-zip", "7z.exe"),
     ...roots.map((root) => path.join(root, "7-Zip", "7z.exe")),
   ]
   // lstat, because app execution aliases are links that cannot be followed.
@@ -33,7 +35,8 @@ function locateEngine() {
 
 function classifyFailure(text, code) {
   if (/Wrong password/i.test(text)) return new EngineError("WRONG_PASSWORD", "암호가 맞지 않습니다.")
-  if (/Enter password/i.test(text)) return new EngineError("PASSWORD_REQUIRED", "암호가 필요합니다.")
+  // With -so the question itself is not printed, only that nobody answered it.
+  if (/Enter password|Break signaled/i.test(text)) return new EngineError("PASSWORD_REQUIRED", "암호가 필요합니다.")
   if (/Is not archive|Cannot open the file as/i.test(text))
     return new EngineError("NOT_ARCHIVE", "압축 파일이 아니거나 파일이 손상되었습니다.")
   if (/not enough space|disk is full|디스크 공간/i.test(text))
@@ -48,18 +51,24 @@ function classifyFailure(text, code) {
   return new EngineError("FAILED", detail || `7-Zip 작업에 실패했습니다. (코드 ${code})`)
 }
 
-function run([command, ...args], { password, passwordTwice = false, onProgress, signal } = {}) {
+// raw gives the output back as bytes; limit stops the engine when a file turns out larger than its listing says.
+function run([command, ...args], { password, passwordTwice = false, onProgress, signal, cwd, raw = false, limit = Infinity } = {}) {
   const exe = locateEngine()
   if (!exe) return Promise.reject(new EngineError("NO_7ZIP", "7-Zip이 설치되어 있지 않습니다."))
   return new Promise((resolve, reject) => {
     let shown = -1
-    const child = spawn(exe, [command, "-sccUTF-8", "-scsUTF-8", ...(onProgress ? ["-bsp2"] : []), ...args], { windowsHide: true })
+    const child = spawn(exe, [command, "-sccUTF-8", "-scsUTF-8", ...(onProgress ? ["-bsp2"] : []), ...args], { windowsHide: true, cwd })
+    let size = 0
     const out = []
     const err = []
     const abort = () => child.kill()
     signal?.addEventListener("abort", abort, { once: true })
     if (signal?.aborted) abort()
-    child.stdout.on("data", (chunk) => out.push(chunk))
+    child.stdout.on("data", (chunk) => {
+      size += chunk.length
+      if (size > limit) child.kill()
+      else out.push(chunk)
+    })
     // Progress goes to stderr so it never mixes with results on stdout.
     child.stderr.on("data", (chunk) => {
       err.push(chunk)
@@ -71,6 +80,8 @@ function run([command, ...args], { password, passwordTwice = false, onProgress, 
     child.on("close", (code) => {
       signal?.removeEventListener("abort", abort)
       if (signal?.aborted) return reject(new EngineError("CANCELLED", "작업을 취소했습니다."))
+      if (size > limit) return reject(new EngineError("TOO_BIG", "미리 보기에는 너무 큰 파일입니다."))
+      if (raw && code === 0) return resolve(Buffer.concat(out))
       const stdout = Buffer.concat(out).toString("utf8")
       const stderr = Buffer.concat(err).toString("utf8")
       if (code === 0) return resolve(stdout)
@@ -179,16 +190,32 @@ function parseListing(text, archivePath) {
   }
 }
 
+// Old ZIP files do not say how their names are written, so the user can choose. Kept per file until the app closes.
+const CODEPAGES = new Set(["949", "932", "936", "950", "65001"])
+const codepages = new Map()
+function setCodepage({ file, codepage }) {
+  if (!codepage) codepages.delete(file)
+  else if (CODEPAGES.has(codepage)) codepages.set(file, codepage)
+  else throw new EngineError("BAD_REQUEST", "알 수 없는 글자 방식입니다.")
+}
+const nameArgs = (archive) => (codepages.has(archive) ? [`-mcp=${codepages.get(archive)}`] : [])
+
 let lastListing = null
 // Opening, extracting and renaming all need the listing, so the last one is kept until the file changes.
 async function openArchive(file, password) {
   const stat = await fsp.stat(file).catch(() => {
     throw new EngineError("NOT_FOUND", "파일을 찾을 수 없습니다.")
   })
-  const key = `${file}|${stat.mtimeMs}|${stat.size}`
+  const codepage = codepages.get(file) ?? null
+  const key = `${file}|${stat.mtimeMs}|${stat.size}|${codepage}`
   // A listing that needed a password is only given back for that same password.
   if (lastListing?.key === key && (lastListing.password === undefined || lastListing.password === password)) return lastListing.result
-  const mine = { key, password, result: run(["l", "-slt", "--", file], { password }).then((text) => parseListing(text, file)) }
+  const read = async () => {
+    const info = parseListing(await run(["l", "-slt", ...nameArgs(file), "--", file], { password }), file)
+    // Writing would mix two ways of storing names in one file.
+    return { ...info, codepage, writable: info.writable && !codepage }
+  }
+  const mine = { key, password, result: read() }
   lastListing = mine
   try {
     const info = await mine.result
@@ -214,15 +241,18 @@ async function freeName(target) {
   }
 }
 
+// Macs store 한 as ㅎ+ㅏ+ㄴ, which Windows shows as split-up letters.
+const joined = (name) => name.normalize("NFC")
+
 // Copies or moves src to dst, merging folders and applying the overwrite rule to files.
-async function transferInto(src, dst, { overwrite, move, signal }) {
+async function transferInto(src, dst, { overwrite, move, signal, join = false }) {
   if (signal?.aborted) throw new EngineError("CANCELLED", "작업을 취소했습니다.")
   const srcStat = await fsp.lstat(src)
   const dstStat = await fsp.lstat(dst).catch(() => null)
   if (srcStat.isDirectory()) {
     if (dstStat && !dstStat.isDirectory()) throw new EngineError("CONFLICT", `같은 이름의 파일이 있습니다: ${path.basename(dst)}`)
     await fsp.mkdir(dst, { recursive: true })
-    for (const name of await fsp.readdir(src)) await transferInto(path.join(src, name), path.join(dst, name), { overwrite, move, signal })
+    for (const name of await fsp.readdir(src)) await transferInto(path.join(src, name), path.join(dst, join ? joined(name) : name), { overwrite, move, signal, join })
     // Skipped files stay in the source, so only an empty folder is removed.
     if (move) await fsp.rmdir(src).catch(() => {})
     return
@@ -247,8 +277,8 @@ const archiveStem = (file) =>
   path.basename(file).replace(/\.\d{3}$/, "").replace(/(\.tar)?\.[^.]+$/i, "").replace(/[. ]+$/, "") || "압축 풀기"
 
 // Smart extraction: a single top-level item goes straight to dest, anything else gets its own folder.
-async function smartFolder(entries, archive, dest, overwrite) {
-  if (new Set(entries.map((e) => e.path.split("\\")[0])).size <= 1) return dest
+const needsFolder = (entries) => new Set(entries.map((e) => e.path.split("\\")[0])).size > 1
+async function ownFolder(archive, dest, overwrite) {
   const folder = path.join(dest, archiveStem(archive))
   return overwrite === "rename" && fs.existsSync(folder) ? freeName(folder) : folder
 }
@@ -256,33 +286,39 @@ async function smartFolder(entries, archive, dest, overwrite) {
 // Tries the password on one locked file first, because a wrong one would otherwise leave empty files behind.
 async function checkPassword(entries, archive, password, ctx) {
   const locked = entries.find((e) => e.encrypted && !e.folder && e.size > 0)
-  if (locked) await withListFile([locked.path], (list) => run(["t", archive, "-y", "-spd", list], { password, signal: ctx.signal }))
+  if (locked) await withListFile([locked.path], (list) => run(["t", archive, "-y", "-spd", ...nameArgs(archive), list], { password, signal: ctx.signal }))
 }
 
 // items are paths inside the archive; base is the folder being viewed, which is stripped from the result.
-// Returns the folder the files ended up in.
-async function extract({ archive, items = [], base = "", dest, overwrite = "rename", smart = false, keepOrigin = true, password }, ctx = {}) {
+// own always makes a folder named after the archive. Returns the folder the files ended up in.
+async function extract({ archive, items = [], base = "", dest, overwrite = "rename", smart = false, own = false, keepOrigin = true, password }, ctx = {}) {
   const flag = OVERWRITE_FLAGS[overwrite]
   if (!flag) throw new EngineError("BAD_REQUEST", "알 수 없는 덮어쓰기 방식입니다.")
   const { entries } = await openArchive(archive, password)
   await checkPassword(entries, archive, password, ctx)
-  if (smart && !items.length) dest = await smartFolder(entries, archive, dest, overwrite)
+  if (!items.length && (own || (smart && needsFolder(entries)))) dest = await ownFolder(archive, dest, overwrite)
   await fsp.mkdir(dest, { recursive: true })
   const unpack = (target, list) =>
-    run(["x", archive, `-o${target}`, "-y", flag, "-spd", ...(keepOrigin ? ["-snz"] : []), ...(list ? [list] : [])], { password, ...ctx })
-  if (!items.length) await unpack(dest)
-  else if (!base) await withListFile(items, (list) => unpack(dest, list))
+    run(["x", archive, `-o${target}`, "-y", flag, "-spd", ...nameArgs(archive), ...(keepOrigin ? ["-snz"] : []), ...(list ? [list] : [])], { password, ...ctx })
+  const unpackItems = (target) => (items.length ? withListFile(items, (list) => unpack(target, list)) : unpack(target))
+  const join = entries.some((e) => e.path !== joined(e.path))
+  if (!base && !join) await unpackItems(dest)
   else {
     const staging = await fsp.mkdtemp(path.join(dest, ".dotori-"))
     try {
-      await withListFile(items, (list) => unpack(staging, list))
+      await unpackItems(staging)
       const root = path.join(staging, base)
-      for (const name of await fsp.readdir(root)) await transferInto(path.join(root, name), path.join(dest, name), { overwrite, move: true, signal: ctx.signal })
+      for (const name of await fsp.readdir(root)) await transferInto(path.join(root, name), path.join(dest, join ? joined(name) : name), { overwrite, move: true, signal: ctx.signal, join })
     } finally {
       await fsp.rm(staging, { recursive: true, force: true })
     }
   }
   return dest
+}
+
+// The bytes of one file, without writing it to disk.
+async function readItem({ archive, item, password, limit }, ctx = {}) {
+  return withListFile([item], (list) => run(["x", archive, "-so", "-y", "-spd", ...nameArgs(archive), list], { password, raw: true, limit, signal: ctx.signal }))
 }
 
 let infoCache
@@ -307,13 +343,13 @@ async function readInfo() {
   return infoCache
 }
 
-async function add({ archive, files, format, level = 5, password, encryptNames = false, volume, sfx = false, create = false }, ctx = {}) {
+async function add({ archive, files, format, level = 5, password, encryptNames = false, volume, sfx = false, create = false, cwd }, ctx = {}) {
   if (create && (fs.existsSync(archive) || fs.existsSync(`${archive}.001`))) throw new EngineError("EXISTS", "같은 이름의 압축 파일이 이미 있습니다.")
   if (!files?.length) throw new EngineError("BAD_REQUEST", "추가할 파일이 없습니다.")
   const info = await engineInfo()
   const spec = info?.formats.find((f) => f.name === format && f.create)
   if (!spec) throw new EngineError("UNSUPPORTED", "이 형식으로는 압축할 수 없습니다.")
-  if (files.some((f) => isInside(f, archive))) throw new EngineError("CONFLICT", "압축 파일을 자기 자신 안에 넣을 수 없습니다.")
+  if (!cwd && files.some((f) => isInside(f, archive))) throw new EngineError("CONFLICT", "압축 파일을 자기 자신 안에 넣을 수 없습니다.")
   if (password && format !== "zip" && format !== "7z") throw new EngineError("UNSUPPORTED", "이 형식은 암호를 지원하지 않습니다.")
   if (volume && !/^\d+[kmg]$/.test(volume)) throw new EngineError("BAD_REQUEST", "분할 크기가 올바르지 않습니다.")
   const pack = async (target, type, list) => {
@@ -324,7 +360,7 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
       if (volume) args.push(`-v${volume}`)
       if (sfx && format === "7z" && info.sfx) args.push("-sfx7z.sfx")
     }
-    await withListFile(list, (file) => run(["a", ...args, file], { password, passwordTwice: true, ...ctx }))
+    await withListFile(list, (file) => run(["a", ...args, file], { password, passwordTwice: true, cwd, ...ctx }))
   }
   // gzip, xz and similar hold one file, so several files or a folder are packed into a tar first.
   if (!spec.single || (files.length === 1 && (await fsp.stat(files[0])).isFile())) return pack(archive, format, files)
@@ -335,6 +371,23 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
     await pack(archive, format, [tar])
   } finally {
     await fsp.rm(staging, { recursive: true, force: true })
+  }
+}
+
+// Puts a changed copy of one file back in its place in the archive.
+async function replaceItem({ archive, item, file, format, password }, ctx = {}) {
+  if (!fs.existsSync(archive)) throw new EngineError("NOT_FOUND", "원래 압축 파일을 찾을 수 없습니다.")
+  const stage = await fsp.mkdtemp(path.join(os.tmpdir(), "dotori-save-"))
+  try {
+    const copy = path.join(stage, item)
+    if (!isInside(stage, copy)) throw new EngineError("BAD_NAME", "사용할 수 없는 이름입니다.")
+    await fsp.mkdir(path.dirname(copy), { recursive: true })
+    await fsp.copyFile(file, copy).catch((e) => {
+      throw ["EBUSY", "EPERM", "EACCES"].includes(e.code) ? new EngineError("BUSY", "다른 프로그램이 파일을 쓰고 있습니다. 그 프로그램에서 파일을 닫은 뒤 다시 저장해 주세요.") : e
+    })
+    await add({ archive, files: [item], format, password, cwd: stage }, ctx)
+  } finally {
+    await fsp.rm(stage, { recursive: true, force: true })
   }
 }
 
@@ -434,4 +487,4 @@ async function listDir(dir) {
   return rows.filter((r) => r && r.name.toLowerCase() !== "desktop.ini")
 }
 
-module.exports = { EngineError, locateEngine, engineInfo, openArchive, extract, add, remove, test, hash, rename, makeFolder, transferFiles, listDir, isInside }
+module.exports = { EngineError, joined, locateEngine, engineInfo, setCodepage, openArchive, readItem, extract, add, replaceItem, remove, test, hash, rename, makeFolder, transferFiles, listDir, isInside }

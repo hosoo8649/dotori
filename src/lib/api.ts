@@ -21,8 +21,12 @@ export type Archive = {
   comment: string | null
   writable: boolean
   encrypted: boolean
+  codepage: string | null
   entries: Entry[]
 }
+export type Preview = { kind: "image"; url: string } | { kind: "text"; text: string }
+export type ShellTask = { action: "here" | "folder" | "pack"; files: string[] }
+export type Edited = { id: string; name: string; archive: string }
 
 export type DiskItem = { path: string; name: string; folder: boolean; size: number | null; modified: string | null; created: string | null }
 export type Engine = {
@@ -36,10 +40,18 @@ export type HashRow = { name: string; size: number; values: Record<string, strin
 export type Overwrite = "rename" | "overwrite" | "skip"
 
 type Calls = {
-  initial: [void, { path: string | null; home: string; engine: Engine | null; mica: boolean }]
+  initial: [void, { path: string | null; home: string; folder: string | null; engine: Engine | null; mica: boolean }]
   listDir: [{ dir: string }, DiskItem[]]
   resolve: [{ target: string }, "folder" | "file" | null]
   openArchive: [{ file: string; password?: string }, Archive]
+  setCodepage: [{ file: string; codepage: string | null }, void]
+  preview: [{ archive?: string; item: string; password?: string }, Preview]
+  dragPrepare: [{ archive: string; items: string[]; base: string; keepOrigin: boolean; password?: string }, string[]]
+  startDrag: [{ files: string[] }, void]
+  answerChange: [{ id: string; save: boolean }, void]
+  getEngine: [void, void]
+  showWindow: [void, void]
+  menuDone: [void, void]
   openFile: [{ file: string }, void]
   showFolder: [{ dir: string }, void]
   reveal: [{ file: string }, void]
@@ -51,7 +63,7 @@ type Calls = {
   setTheme: [{ theme: string }, void]
   setMica: [{ on: boolean }, void]
   extract: [
-    { archive: string; items?: string[]; base?: string; dest: string; overwrite: Overwrite; smart?: boolean; keepOrigin: boolean; password?: string },
+    { archive: string; items?: string[]; base?: string; dest: string; overwrite: Overwrite; smart?: boolean; own?: boolean; keepOrigin: boolean; password?: string },
     string,
   ]
   add: [
@@ -92,7 +104,7 @@ type Bridge = {
   call: (name: string, payload: unknown, jobId?: string) => Promise<{ ok: true; json?: string } | { ok: false; code: string; message: string }>
   cancel: (jobId: string) => void
   pathForFile: (file: File) => string
-  on: (event: "progress" | "open-path", listener: (data: never) => void) => () => void
+  on: (event: "progress" | "open-path" | "shell-action" | "edited", listener: (data: never) => void) => () => void
 }
 
 declare global {

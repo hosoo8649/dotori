@@ -6,7 +6,9 @@ const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
 const { _electron } = require("playwright-core")
+const { spawn } = require("node:child_process")
 const engine = require("../electron/engine.cjs")
+const oldZip = require("./old-zip.cjs")
 
 const SHOTS = process.env.SHOTS
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "dotori-ui-"))
@@ -40,7 +42,9 @@ before(async () => {
   const make = (name, kb) => fs.writeFileSync(path.join(dir, name), Buffer.concat([crypto.randomBytes(kb * 700), Buffer.alloc(kb * 324)]))
   make("A사 도입 사례.pdf", 2400)
   make("B사 구축 사례.pdf", 1800)
-  make("표지 이미지.png", 640)
+  // A real picture with extra bytes after its end, which image readers ignore.
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFUlEQVR4nGP43y0ER37KEnDEMLQkAMN9RKGBba1tAAAAAElFTkSuQmCC", "base64")
+  fs.writeFileSync(path.join(dir, "표지 이미지.png"), Buffer.concat([png, crypto.randomBytes(300000)]))
   make("고객 목록.xlsx", 85)
   fs.writeFileSync(path.join(dir, "안내.txt"), "안내문입니다.\n".repeat(400))
   fs.writeFileSync(path.join(dir, "2026", "C사 인터뷰.docx"), crypto.randomBytes(90000))
@@ -48,7 +52,7 @@ before(async () => {
   await engine.add({ archive: at("잠김.7z"), files: [path.join(dir, "안내.txt")], format: "7z", password: "pw", encryptNames: true })
   fs.mkdirSync(at("profile"))
   fs.writeFileSync(at("profile", "window.json"), JSON.stringify({ x: 60, y: 50, width: 1100, height: 720, maximized: false }))
-  app = await _electron.launch({ colorScheme: null, args: [path.join(__dirname, ".."), `--user-data-dir=${at("profile")}`, at("고객사례 pdf.zip")] })
+  app = await _electron.launch({ colorScheme: null, args: [path.join(__dirname, ".."), `--user-data-dir=${at("profile")}`, "--inactive", at("고객사례 pdf.zip")] })
   page = await app.firstWindow()
   page.setDefaultTimeout(8000)
   page.on("console", (m) => ["error", "warning"].includes(m.type()) && problems.push(m.text()))
@@ -119,6 +123,127 @@ test("opens a file from the archive and shows properties", async () => {
   await dialog().getByText("CRC32").waitFor()
   await shot("4-properties")
   await page.keyboard.press("Escape")
+})
+
+test("asks to save a file that was changed after opening it from the archive", async () => {
+  const [, file] = (await app.evaluate(() => globalThis.calls)).findLast(([k, p]) => k === "open" && p.endsWith("고객 목록.xlsx"))
+  const focus = () => app.evaluate(({ BrowserWindow }) => void BrowserWindow.getAllWindows()[0].emit("focus"))
+  await focus()
+  await page.waitForTimeout(300)
+  assert.equal(await page.getByRole("alertdialog").count(), 0)
+  fs.writeFileSync(file, "first change")
+  await focus()
+  await page.getByRole("alertdialog").getByRole("button", { name: "저장 안 함" }).click()
+  await focus()
+  await page.waitForTimeout(300)
+  assert.equal(await page.getByRole("alertdialog").count(), 0)
+  fs.writeFileSync(file, "second change!")
+  // Closing the window must ask first, because the copy is deleted with the app.
+  await app.evaluate(({ BrowserWindow }) => void BrowserWindow.getAllWindows()[0].close())
+  await page.getByRole("alertdialog").waitFor()
+  await shot("12-save-back")
+  await app.evaluate(({ BrowserWindow }) => void (BrowserWindow.getAllWindows()[0].close = () => globalThis.calls.push(["close"])))
+  await page.getByRole("alertdialog").getByRole("button", { name: "저장", exact: true }).click()
+  await toast("압축 파일에 저장했습니다")
+  assert.equal((await engine.readItem({ archive: at("고객사례 pdf.zip"), item: "새 폴더\\고객 목록.xlsx", limit: 1000 })).toString(), "second change!")
+  await page.waitForTimeout(100)
+  assert.ok((await app.evaluate(() => globalThis.calls)).some(([k]) => k === "close"))
+  await app.evaluate(({ BrowserWindow }) => void delete BrowserWindow.getAllWindows()[0].close)
+})
+
+test("previews pictures and text without extracting", async () => {
+  await row("표지 이미지.png").click()
+  await page.keyboard.press("Space")
+  await page.waitForFunction(() => document.querySelector('[role="dialog"] img')?.naturalWidth === 8)
+  // A large picture has to fit in its frame.
+  await page.evaluate(async () => {
+    const img = document.querySelector('[role="dialog"] img')
+    const canvas = Object.assign(document.createElement("canvas"), { width: 3000, height: 4000 })
+    canvas.getContext("2d").fillRect(0, 0, 3000, 4000)
+    img.src = canvas.toDataURL()
+    await img.decode()
+  })
+  const fits = await page.evaluate(() => {
+    const img = document.querySelector('[role="dialog"] img')
+    const [a, b] = [img.getBoundingClientRect(), img.parentElement.getBoundingClientRect()]
+    return a.top >= b.top && a.bottom <= b.bottom && a.left >= b.left && a.right <= b.right && getComputedStyle(img).objectFit === "scale-down"
+  })
+  assert.ok(fits)
+  await shot("13-preview")
+  await page.keyboard.press("Space")
+  await dialog().waitFor({ state: "hidden" })
+  await goTo(at("원본", "새 폴더"))
+  await row("표지 이미지.png").click({ button: "right" })
+  await page.getByRole("menuitem", { name: "미리 보기" }).click()
+  await dialog().getByText("2 / 2").waitFor()
+  await page.keyboard.press("ArrowLeft")
+  await dialog().getByText("안내문입니다.").waitFor()
+  await page.keyboard.press("Escape")
+  await dialog().waitFor({ state: "hidden" })
+})
+
+test("drags files out of the archive, but only while the button is held", async () => {
+  await goTo(at("고객사례 pdf.zip"))
+  await row("새 폴더").dblclick()
+  await app.evaluate(({ BrowserWindow }) => void (BrowserWindow.getAllWindows()[0].webContents.startDrag = (d) => globalThis.calls.push(["drag", ...d.files])))
+  const drags = async () => (await app.evaluate(() => globalThis.calls)).filter(([k]) => k === "drag")
+  const from = await row("A사 도입 사례.pdf").boundingBox()
+  const grab = async () => {
+    await page.mouse.move(from.x + 200, from.y + 20)
+    await page.mouse.down()
+    await page.mouse.move(from.x + 260, from.y + 60, { steps: 6 })
+  }
+  // Let go at once, long before the file is ready.
+  await page.evaluate(() => window.addEventListener("dragstart", () => window.dispatchEvent(new MouseEvent("mouseup")), { once: true }))
+  await grab()
+  await page.mouse.up()
+  await toast("다시 끌어서 꺼내세요")
+  assert.equal((await drags()).length, 0)
+  await grab()
+  for (let i = 0; i < 40 && !(await drags()).length; i++) await page.waitForTimeout(50)
+  await page.mouse.up()
+  const [[, file]] = await drags()
+  assert.equal(path.basename(file), "A사 도입 사례.pdf")
+  assert.deepEqual(fs.readFileSync(file), fs.readFileSync(at("원본", "새 폴더", "A사 도입 사례.pdf")))
+})
+
+test("repairs broken names of an old archive", async () => {
+  fs.writeFileSync(at("일본 자료.zip"), oldZip([[oldZip.JAPANESE, "jp"]]))
+  await goTo(at("일본 자료.zip"))
+  await page.getByRole("heading", { name: "일본 자료.zip" }).waitFor()
+  assert.equal(await row("日本.txt").count(), 0)
+  await button("더 보기").click()
+  await page.getByRole("menuitem", { name: "깨진 파일 이름 고치기" }).click()
+  await page.getByRole("menuitemradio", { name: "일본어" }).click()
+  await row("日本.txt").waitFor()
+})
+
+// What the Explorer menu does: the app is started again with a command and one file.
+const start = (profile, ...args) => {
+  const { ELECTRON_RUN_AS_NODE, ...env } = process.env
+  const child = spawn(require("electron"), [path.join(__dirname, ".."), `--user-data-dir=${at(profile)}`, "--inactive", ...args], { env, stdio: "ignore" })
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => (child.kill(), reject(new Error("the app did not close by itself"))), 15000)
+    child.on("exit", (code) => (clearTimeout(timer), resolve(code)))
+  })
+}
+
+test("Explorer menu: extracts and closes by itself", async () => {
+  fs.mkdirSync(at("메뉴"))
+  await engine.add({ archive: at("메뉴", "둘.zip"), files: [at("추가.txt"), at("일본 자료.zip")], format: "zip" })
+  await start("menu-profile", "--extract-here", at("메뉴", "둘.zip"))
+  assert.deepEqual(fs.readdirSync(at("메뉴", "둘")).sort(), ["일본 자료.zip", "추가.txt"])
+  await start("menu-profile", "--extract-folder", at("메뉴", "둘.zip"))
+  assert.ok(fs.existsSync(at("메뉴", "둘_1", "추가.txt")))
+})
+
+test("Explorer menu: several files arrive as one task in the open window", async () => {
+  await Promise.all([start("profile", "--pack", at("추가.txt")), start("profile", "--pack", at("일본 자료.zip"))])
+  await dialog().getByText(/외 1개/).waitFor()
+  await start("profile", "--pack", at("원본"))
+  await dialog().getByText(/외 2개/).waitFor()
+  await page.keyboard.press("Escape")
+  await dialog().waitFor({ state: "hidden" })
 })
 
 test("asks for a password, rejects a wrong one, then opens", async () => {

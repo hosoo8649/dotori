@@ -3,10 +3,12 @@ import {
   ArchiveIcon,
   CopyIcon,
   EllipsisIcon,
+  EyeIcon,
   FolderInputIcon,
   FolderPlusIcon,
   HashIcon,
   InfoIcon,
+  LanguagesIcon,
   PackageOpenIcon,
   PencilIcon,
   PlusIcon,
@@ -25,7 +27,9 @@ import {
   JobDialog,
   NameDialog,
   PasswordDialog,
+  PreviewDialog,
   PropertiesDialog,
+  SaveBackDialog,
   SettingsDialog,
   type CompressChoice,
   type ExtractChoice,
@@ -35,27 +39,38 @@ import { PathBar } from "@/components/path-bar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Separator } from "@/components/ui/separator"
 import { Toaster } from "@/components/ui/sonner"
-import { ApiError, call, messageOf, type Archive, type Engine } from "@/lib/api"
-import { archiveRows, baseName, diskRows, formatSize, isArchive, parentDir, searchBelow, sortRows, stem, type Place, type Row, type Sort, type SortKey } from "@/lib/files"
+import { ApiError, call, messageOf, type Archive, type Edited, type Engine, type ShellTask } from "@/lib/api"
+import { archiveRows, baseName, canPreview, diskRows, formatSize, isArchive, parentDir, searchBelow, sortRows, stem, type Place, type Row, type Sort, type SortKey } from "@/lib/files"
 import { useSettings } from "@/lib/settings"
 
 type Modal =
   | { type: "extract"; archives: string[]; items: string[]; base: string; dest: string }
   | { type: "transfer"; move: boolean; paths: string[]; dest: string }
-  | { type: "compress"; files: string[]; needsTar: boolean; dir: string; name: string; error?: string }
+  | { type: "compress"; files: string[]; needsTar: boolean; dir: string; name: string; error?: string; menu?: boolean }
   | { type: "delete"; rows: Row[] }
   | { type: "rename"; row: Row }
   | { type: "folder" }
   | { type: "properties"; row: Row | null }
   | { type: "hash"; files: string[] }
+  | { type: "preview"; rows: Row[]; start: number }
   | { type: "settings" }
 
 type View = { place: Place; rows: Row[]; archive: Archive | null }
 type Action = { label: string; icon: typeof PlusIcon; run: () => void; enabled: boolean; keys?: string; danger?: boolean }
+
+// How old ZIP files may have stored their names.
+const CODEPAGES: [string, string][] = [
+  ["auto", "자동"],
+  ["949", "한국어"],
+  ["932", "일본어"],
+  ["936", "중국어 (간체)"],
+  ["950", "중국어 (번체)"],
+  ["65001", "유니코드 (UTF-8)"],
+]
 
 const START: View = { place: { kind: "disk", dir: "" }, rows: [], archive: null }
 
@@ -76,11 +91,17 @@ export default function App() {
   const [job, setJob] = useState<{ id: string; title: string; percent: number | null } | null>(null)
   const [ask, setAsk] = useState<{ file: string; wrong: boolean; answer: (p: string | null) => void } | null>(null)
   const [dropping, setDropping] = useState(false)
+  const [edited, setEdited] = useState<Edited[]>([])
 
   const passwords = useRef(new Map<string, string>())
   const loading = useRef(0)
   // Where a Shift selection starts. The cursor is the end that moves.
   const anchor = useRef<string | null>(null)
+  // Files being dragged out of this window, so that dropping them back here does nothing.
+  const dragging = useRef(false)
+  const dragged = useRef(new Set<string>())
+  // The open archive has to be read again although the file is the same.
+  const stale = useRef(false)
   const { place, archive } = view
   const inArchive = place.kind === "archive"
 
@@ -104,6 +125,7 @@ export default function App() {
         return result
       } catch (e) {
         if (!(e instanceof ApiError) || !["PASSWORD_REQUIRED", "WRONG_PASSWORD"].includes(e.code)) throw e
+        await call("showWindow", undefined)
         const answer = await new Promise<string | null>((resolve) => setAsk({ file, wrong: e.code === "WRONG_PASSWORD", answer: resolve }))
         setAsk(null)
         if (answer === null) throw new ApiError("CANCELLED", "작업을 취소했습니다.")
@@ -141,9 +163,10 @@ export default function App() {
       const turn = ++loading.current
       try {
         // Moving around inside an open archive needs no new read.
-        const same = history !== "keep" && next.kind === "archive" && archive?.path === next.file
+        const same = history !== "keep" && !stale.current && next.kind === "archive" && archive?.path === next.file
         const result = same ? { place: next, rows: archiveRows(archive, next.inner), archive } : await load(next)
         if (turn !== loading.current) return false
+        stale.current = false
         setView(result)
         if (history !== "keep") {
           setSelected(new Set())
@@ -177,21 +200,61 @@ export default function App() {
     toast.error("그런 폴더나 파일이 없습니다.")
   }
 
-  const latest = useRef({ show, goPath })
-  latest.current = { show, goPath }
+  // A command from the Explorer menu.
+  const runTask = async ({ action, files }: ShellTask) => {
+    // On a busy PC the last of several selected files can arrive after the dialog is already open.
+    if (action === "pack" && modal?.type === "compress" && modal.menu && !job) return startCompress([...modal.files, ...files], true)
+    if (modal || job || ask) {
+      await call("showWindow", undefined)
+      return void toast.error("지금 하는 작업이 끝난 뒤 다시 해 주세요.")
+    }
+    if (action === "pack") {
+      await call("showWindow", undefined)
+      return startCompress(files, true)
+    }
+    try {
+      let dest = ""
+      for (const file of files)
+        dest = await unlock(file, (password) =>
+          work(`${baseName(file)} 푸는 중`, (id) =>
+            call("extract", { archive: file, dest: parentDir(file), overwrite: "rename", smart: settings.smart, own: action === "folder", keepOrigin: settings.keepOrigin, password }, id)
+          )
+        )
+      toast.success("압축을 풀었습니다.", { description: dest, action: { label: "폴더 열기", onClick: () => void call("showFolder", { dir: dest }) } })
+      if (settings.openAfter) await call("showFolder", { dir: dest })
+      if (!inArchive) await refresh()
+      await call("menuDone", undefined)
+    } catch (e) {
+      await call("showWindow", undefined)
+      report(e)
+    }
+  }
+
+  const latest = useRef({ show, goPath, runTask })
+  latest.current = { show, goPath, runTask }
   useEffect(() => {
     call("initial", undefined).then(async (info) => {
       setEngine(info.engine)
       setHome(info.home)
       setMicaAvailable(info.mica)
-      if (!info.engine) toast.error("7-Zip을 찾지 못했습니다. 7-Zip을 설치한 뒤 다시 열어 주세요.", { duration: Infinity })
+      if (!info.engine) toast.error("압축 엔진을 찾지 못했습니다.", {
+          description: "도토리를 다시 설치하거나, 7-Zip을 설치한 뒤 다시 열어 주세요.",
+          duration: Infinity,
+          action: { label: "7-Zip 받기", onClick: () => void call("getEngine", undefined) },
+        })
       const opened = info.path && (await call("resolve", { target: info.path })) === "file" && (await latest.current.show({ kind: "archive", file: info.path, inner: "" }))
-      if (!opened) await latest.current.show({ kind: "disk", dir: info.home })
+      if (!opened) await latest.current.show({ kind: "disk", dir: info.folder ?? info.home })
       setReady(true)
     }, report)
+    // One after another, because Explorer can send several.
+    let queue = Promise.resolve()
+    const offTask = window.sevenZip.on("shell-action", (task: ShellTask) => void (queue = queue.then(() => latest.current.runTask(task))))
+    const offEdited = window.sevenZip.on("edited", (list: Edited[]) => setEdited((old) => [...old, ...list]))
     const offPath = window.sevenZip.on("open-path", (file: string) => void latest.current.goPath(file))
     const offProgress = window.sevenZip.on("progress", (p: { id: string; percent: number }) => setJob((j) => (j?.id === p.id ? { ...j, percent: p.percent } : j)))
     return () => {
+      offTask()
+      offEdited()
       offPath()
       offProgress()
     }
@@ -244,11 +307,11 @@ export default function App() {
   const onlyArchives = pickedArchives.length > 0 && pickedArchives.length === picked.length
   const canWrite = place.kind === "disk" ? Boolean(place.dir) : Boolean(archive?.writable)
 
-  const startCompress = async (files: string[]) => {
+  const startCompress = async (files: string[], menu = false) => {
     const folder = files.length === 1 && (await call("resolve", { target: files[0] })) === "folder"
     const dir = parentDir(files[0]) || home
     const name = files.length > 1 ? baseName(dir).replace(":", "") || "압축" : folder ? baseName(files[0]) : stem(baseName(files[0]))
-    setModal({ type: "compress", files, needsTar: folder || files.length > 1, dir, name })
+    setModal({ type: "compress", files, needsTar: folder || files.length > 1, dir, name, menu })
   }
 
   const addToArchive = async (files: string[]) => {
@@ -354,7 +417,67 @@ export default function App() {
     await refresh()
   }
 
+  const doSaveBack = async (item: Edited, save: boolean) => {
+    setEdited((list) => list.filter((e) => e.id !== item.id))
+    try {
+      if (!save) return await call("answerChange", { id: item.id, save })
+      await work(`${item.name} 저장하는 중`, (id) => call("answerChange", { id: item.id, save }, id))
+      toast.success("바뀐 내용을 압축 파일에 저장했습니다.", { description: item.name })
+      if (place.kind === "archive" && place.file === item.archive) await refresh()
+    } catch (e) {
+      report(e)
+    }
+  }
+
+  const loadPreview = useCallback(
+    (row: Row, id: string) =>
+      place.kind === "archive" ? unlock(place.file, (password) => call("preview", { archive: place.file, item: row.path, password }, id)) : call("preview", { item: row.path }, id),
+    [place, unlock]
+  )
+
+  const dragOut = async (row: Row, e: DragEvent) => {
+    e.preventDefault()
+    if (modal || job || ask) return
+    const group = selected.has(row.path) ? picked : [row]
+    if (!selected.has(row.path)) pick(row, "one")
+    let held = true
+    const release = () => (held = false)
+    window.addEventListener("mouseup", release, { once: true, capture: true })
+    try {
+      const items = group.map((r) => r.path)
+      const files =
+        place.kind === "disk"
+          ? items
+          : await unlock(place.file, (password) =>
+              work("꺼낼 파일 준비 중", (id) => call("dragPrepare", { archive: place.file, items, base: place.inner, keepOrigin: settings.keepOrigin, password }, id))
+            )
+      // Starting a drag after the button was let go would drop the files at once, wherever the pointer is.
+      if (!held) return void toast("준비됐습니다. 다시 끌어서 꺼내세요.")
+      dragged.current = new Set(files)
+      dragging.current = true
+      await call("startDrag", { files })
+    } catch (err) {
+      report(err)
+    } finally {
+      dragging.current = false
+      window.removeEventListener("mouseup", release, { capture: true })
+    }
+  }
+
+  const chooseCodepage = async (value: string) => {
+    if (place.kind !== "archive") return
+    try {
+      await call("setCodepage", { file: place.file, codepage: value === "auto" ? null : value })
+      stale.current = true
+      await show({ ...place, inner: "" })
+    } catch (e) {
+      report(e)
+    }
+  }
+
+  const previews = picked.length === 1 && canPreview(picked[0]) ? rows.filter(canPreview) : []
   const act = {
+    preview: { label: "미리 보기", icon: EyeIcon, keys: "Space", enabled: previews.length > 0, run: () => setModal({ type: "preview", rows: previews, start: previews.indexOf(picked[0]) }) },
     extract: {
       label: "압축 풀기",
       icon: PackageOpenIcon,
@@ -403,7 +526,7 @@ export default function App() {
       F5: () => run(act.copy),
       F6: () => run(act.move),
       Escape: () => setSelected(new Set()),
-      ...(!onButton && { Enter: () => rows[at] && open(rows[at]) }),
+      ...(!onButton && { Enter: () => rows[at] && open(rows[at]), " ": () => run(act.preview) }),
       ...(e.ctrlKey && {
         a: () => setSelected(new Set(rows.map((r) => r.path))),
         e: () => run(act.extract),
@@ -429,7 +552,7 @@ export default function App() {
     e.preventDefault()
     setDropping(false)
     const files = [...e.dataTransfer.files].map((f) => window.sevenZip.pathForFile(f)).filter(Boolean)
-    if (!files.length || modal || job) return
+    if (!files.length || modal || job || files.every((f) => dragged.current.has(f))) return
     if (archive?.writable) void addToArchive(files)
     else if (files.length === 1 && isArchive(files[0])) void show({ kind: "archive", file: files[0], inner: "" })
     else void startCompress(files)
@@ -459,6 +582,7 @@ export default function App() {
     <div
       className="flex h-full flex-col"
       onDragOver={(e) => {
+        if (dragging.current) return
         e.preventDefault()
         if (e.dataTransfer.types.includes("Files")) setDropping(true)
       }}
@@ -481,8 +605,23 @@ export default function App() {
               <EllipsisIcon />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-52">
-            {menuItems(DropdownMenuItem, [act.folder, act.rename, act.hash])}
+          <DropdownMenuContent align="end" className="w-56">
+            {menuItems(DropdownMenuItem, [act.preview, act.folder, act.rename, act.hash])}
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger disabled={archive?.type !== "zip"} className="data-[disabled]:pointer-events-none data-[disabled]:opacity-50">
+                <LanguagesIcon />
+                깨진 파일 이름 고치기
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent>
+                <DropdownMenuRadioGroup value={archive?.codepage ?? "auto"} onValueChange={(v) => void chooseCodepage(v)}>
+                  {CODEPAGES.map(([value, label]) => (
+                    <DropdownMenuRadioItem key={value} value={value}>
+                      {label}
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
             <DropdownMenuSeparator />
             {menuItems(DropdownMenuItem, [act.refresh, act.settings])}
           </DropdownMenuContent>
@@ -519,6 +658,7 @@ export default function App() {
                   onPick={pick}
                   onPickAll={(all) => setSelected(new Set(all ? rows.map((r) => r.path) : []))}
                   onOpen={open}
+                  onDragOut={here || inArchive ? dragOut : undefined}
                 />
               ) : (
                 ready && (
@@ -536,7 +676,7 @@ export default function App() {
             </div>
           </ContextMenuTrigger>
           <ContextMenuContent className="w-52">
-            {menuItems(ContextMenuItem, [act.extract, act.add, act.test])}
+            {menuItems(ContextMenuItem, [act.preview, act.extract, act.add, act.test])}
             <ContextMenuSeparator />
             {menuItems(ContextMenuItem, [act.copy, act.move, act.rename, act.remove])}
             <ContextMenuSeparator />
@@ -584,12 +724,14 @@ export default function App() {
           onClose={() => setModal(null)}
         />
       )}
-      {modal?.type === "compress" && <CompressDialog {...modal} engine={engine} onSubmit={(c) => doCompress(modal, c)} onClose={() => setModal(null)} />}
+      {modal?.type === "compress" && <CompressDialog key={modal.files.length} {...modal} engine={engine} onSubmit={(c) => doCompress(modal, c)} onClose={() => setModal(null)} />}
       {modal?.type === "delete" && <DeleteDialog rows={modal.rows} permanent={inArchive} onConfirm={() => doDelete(modal.rows)} onClose={() => setModal(null)} />}
       {modal?.type === "rename" && <NameDialog title="이름 바꾸기" submit="바꾸기" initial={modal.row.name} onSubmit={(n) => doName(n, modal.row)} onClose={() => setModal(null)} />}
       {modal?.type === "folder" && <NameDialog title="새 폴더" submit="만들기" initial="" onSubmit={(n) => doName(n, null)} onClose={() => setModal(null)} />}
       {modal?.type === "properties" && <PropertiesDialog row={modal.row} archive={archive} onClose={() => setModal(null)} />}
       {modal?.type === "hash" && <HashDialog files={modal.files} onClose={() => setModal(null)} />}
+      {modal?.type === "preview" && <PreviewDialog rows={modal.rows} start={modal.start} load={loadPreview} onClose={() => setModal(null)} />}
+      {edited[0] && !job && !ask && <SaveBackDialog key={edited[0].id} item={edited[0]} onAnswer={(save) => doSaveBack(edited[0], save)} />}
       {modal?.type === "settings" && <SettingsDialog settings={settings} micaAvailable={micaAvailable} engine={engine} onChange={update} onClose={() => setModal(null)} />}
       {job && <JobDialog title={job.title} percent={job.percent} onCancel={() => window.sevenZip.cancel(job.id)} />}
       {ask && <PasswordDialog key={String(ask.wrong) + ask.file} file={ask.file} wrong={ask.wrong} onAnswer={ask.answer} />}

@@ -5,6 +5,7 @@ const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
 const engine = require("../electron/engine.cjs")
+const oldZip = require("./old-zip.cjs")
 
 let root
 const at = (...p) => path.join(root, ...p)
@@ -234,4 +235,66 @@ test("a kept listing is never stale and never skips the password", async () => {
   await assert.rejects(engine.openArchive(locked), code("PASSWORD_REQUIRED"))
   await engine.openArchive(locked, "pw")
   await assert.rejects(engine.openArchive(locked, "nope"), code("WRONG_PASSWORD"))
+})
+
+test("a changed file goes back to its place and hidden names stay hidden", async () => {
+  fs.writeFileSync(at("changed.txt"), "고친 내용")
+  for (const [name, extra] of [["back.zip", {}], ["back.7z", { password: "pw", encryptNames: true }]]) {
+    const archive = await make(name, extra)
+    const before = (await engine.openArchive(archive, extra.password)).entries.map((e) => e.path).sort()
+    await engine.replaceItem({ archive, item: "새 폴더\\하위\\[a] b.txt", file: at("changed.txt"), format: path.extname(name).slice(1), password: extra.password })
+    assert.deepEqual((await engine.openArchive(archive, extra.password)).entries.map((e) => e.path).sort(), before)
+    await engine.extract({ archive, dest: at(`out-${name}`), password: extra.password })
+    assert.equal(read(`out-${name}`, "새 폴더", "하위", "[a] b.txt"), "고친 내용")
+    assert.equal(read(`out-${name}`, "root.txt"), "root")
+  }
+  await assert.rejects(engine.openArchive(at("back.7z")), code("PASSWORD_REQUIRED"))
+  await assert.rejects(engine.replaceItem({ archive: at("gone.zip"), item: "a.txt", file: at("changed.txt"), format: "zip" }), code("NOT_FOUND"))
+  assert.equal(fs.existsSync(at("gone.zip")), false)
+  await assert.rejects(engine.replaceItem({ archive: at("back.zip"), item: "..\\..\\x.txt", file: at("changed.txt"), format: "zip" }), code("BAD_NAME"))
+})
+
+test("one file can be read without extracting, up to a limit", async () => {
+  const archive = await make("peek.zip", { password: "pw" })
+  const item = "새 폴더\\안녕.txt"
+  assert.equal((await engine.readItem({ archive, item, password: "pw", limit: 1000 })).toString(), "안녕하세요")
+  await assert.rejects(engine.readItem({ archive, item, password: "pw", limit: 3 }), code("TOO_BIG"))
+  await assert.rejects(engine.readItem({ archive, item, limit: 1000 }), code("PASSWORD_REQUIRED"))
+  await assert.rejects(engine.readItem({ archive, item, password: "no", limit: 1000 }), code("WRONG_PASSWORD"))
+})
+
+test("split-up Hangul from a Mac is joined when extracting", async () => {
+  const mac = (s) => s.normalize("NFD")
+  fs.mkdirSync(at("mac", mac("한글 폴더")), { recursive: true })
+  fs.writeFileSync(at("mac", mac("한글 폴더"), mac("보고서.txt")), "m")
+  await engine.add({ archive: at("mac.zip"), files: [at("mac", mac("한글 폴더"))], format: "zip" })
+  const { entries } = await engine.openArchive(at("mac.zip"))
+  assert.ok(entries.some((e) => e.path === mac("한글 폴더\\보고서.txt")))
+  await engine.extract({ archive: at("mac.zip"), dest: at("mac-all") })
+  assert.deepEqual(fs.readdirSync(at("mac-all")), ["한글 폴더"])
+  assert.deepEqual(fs.readdirSync(at("mac-all", "한글 폴더")), ["보고서.txt"])
+  await engine.extract({ archive: at("mac.zip"), items: [mac("한글 폴더\\보고서.txt")], base: mac("한글 폴더"), dest: at("mac-one") })
+  assert.deepEqual(fs.readdirSync(at("mac-one")), ["보고서.txt"])
+})
+
+test("names of an old Japanese archive can be repaired", async () => {
+  const file = at("japan.zip")
+  fs.writeFileSync(file, oldZip([[oldZip.JAPANESE, "jp"]]))
+  assert.notEqual((await engine.openArchive(file)).entries[0].path, "日本.txt")
+  engine.setCodepage({ file, codepage: "932" })
+  const info = await engine.openArchive(file)
+  assert.equal(info.entries[0].path, "日本.txt")
+  assert.equal(info.writable, false)
+  await engine.extract({ archive: file, items: ["日本.txt"], dest: at("japan") })
+  assert.equal(read("japan", "日本.txt"), "jp")
+  engine.setCodepage({ file, codepage: null })
+  assert.equal((await engine.openArchive(file)).writable, true)
+  assert.throws(() => engine.setCodepage({ file, codepage: "1 -o" }), code("BAD_REQUEST"))
+})
+
+test("extracting to an own folder always makes one", async () => {
+  await engine.add({ archive: at("하나.zip"), files: [at("src", "root.txt")], format: "zip" })
+  assert.equal(await engine.extract({ archive: at("하나.zip"), dest: at("own"), own: true }), at("own", "하나"))
+  assert.equal(await engine.extract({ archive: at("하나.zip"), dest: at("own"), own: true }), at("own", "하나_1"))
+  assert.equal(read("own", "하나", "root.txt"), "root")
 })

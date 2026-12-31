@@ -28,7 +28,7 @@ function crumbs(place: Place): Crumb[] {
   })
   if (place.kind === "archive" && place.inner) {
     const inner = place.inner.split("\\")
-    inner.forEach((label, i) => list.push({ label, place: { ...place, inner: inner.slice(0, i + 1).join("\\") } }))
+    inner.forEach((label, i) => list.push({ label: label.normalize("NFC"), place: { ...place, inner: inner.slice(0, i + 1).join("\\") } }))
   }
   return list
 }
