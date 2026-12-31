@@ -1,10 +1,11 @@
-const { app, BrowserWindow, dialog, ipcMain, nativeTheme, screen, shell } = require("electron")
+const { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, safeStorage, screen, shell } = require("electron")
 const fs = require("node:fs")
 const fsp = require("node:fs/promises")
 const os = require("node:os")
 const path = require("node:path")
 const { pathToFileURL } = require("node:url")
 const engine = require("./engine.cjs")
+const passwordStore = require("./passwords.cjs")
 
 const PAGE = path.join(__dirname, "..", "dist", "index.html")
 const TITLE_BAR = 44
@@ -12,37 +13,159 @@ const TITLE_BAR = 44
 const MICA = process.platform === "win32" && Number(os.release().split(".")[2]) >= 22621
 // Opening these straight from an archive would run them, so they have to be extracted first.
 const RUNNABLE = /\.(exe|com|scr|pif|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|msi|msp|msix|appx|appinstaller|lnk|url|reg|cpl|dll|jar|chm|iso|img|vhd|vhdx)$/i
-const ARCHIVE = /\.(zip|zipx|7z|rar|tar|gz|tgz|bz2|tbz2?|xz|txz|zst|tzst|br|lz4|lz5|liz|lz|cab|wim|esd|arj|lzh|lha|z|cpio|rpm|deb|001)$/i
+const ARCHIVE = /\.(zip|zipx|7z|rar|tar|gz|tgz|bz2|tbz2?|xz|txz|zst|tzst|br|lz4|lz5|liz|lz|cab|wim|esd|arj|lzh|lha|z|cpio|rpm|deb|alz|egg|001)$/i
+
+const IMAGES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", svg: "image/svg+xml", ico: "image/x-icon", avif: "image/avif" }
+// Commands of the Explorer menu.
+const MENU = { "--extract-here": "here", "--extract-folder": "folder", "--pack": "pack" }
 
 // A plain folder name for settings, whatever the display name is.
 if (!app.commandLine.hasSwitch("user-data-dir")) app.setPath("userData", path.join(app.getPath("appData"), "Dotori"))
 app.setAppUserModelId("Dotori")
 
+const boundsFile = () => path.join(app.getPath("userData"), "window.json")
+function lastWindow() {
+  try {
+    return JSON.parse(fs.readFileSync(boundsFile(), "utf8"))
+  } catch {
+    return {}
+  }
+}
+// The screen is a plain list. Without the graphics card and a separate network process it opens sooner and
+// needs less memory. It scrolls just as smoothly up to about this many pixels, so only larger windows use the card.
+if (!(lastWindow().pixels > 3e6)) app.disableHardwareAcceleration()
+app.commandLine.appendSwitch("enable-features", "NetworkServiceInProcess2")
+
+const passwords = passwordStore(path.join(app.getPath("userData"), "passwords.dat"), { lock: (text) => safeStorage.encryptString(text), unlock: (data) => safeStorage.decryptString(data) })
+
 let win
 let tempRoot
 const jobs = new Map()
 
-const pathFromArgs = (argv) => argv.slice(app.isPackaged ? 1 : 2).find((a) => !a.startsWith("-") && path.isAbsolute(a) && fs.existsSync(a)) ?? null
+// Files the user opened from the archive, with what they looked like then.
+const opened = new Map()
+let closing = false
+
+function readArgs(argv) {
+  const own = [process.execPath, app.getAppPath()].map((p) => path.resolve(p).toLowerCase())
+  const files = argv.filter((a) => !a.startsWith("-") && path.isAbsolute(a) && !own.includes(path.resolve(a).toLowerCase()) && fs.existsSync(a))
+  return { action: MENU[argv.find((a) => Object.hasOwn(MENU, a))], files }
+}
+const first = readArgs(process.argv)
+let startPath = first.action ? null : (first.files[0] ?? null)
+// Extracting from the menu needs no window unless it takes a while, so the app comes and goes on its own.
+let quiet = first.action === "here" || first.action === "folder"
+
+// Explorer starts the app once per selected file. Those starts are gathered into one task.
+const tasks = []
+let pageReady = false
+let taskTimer
+function collect(action, files) {
+  if (!files.length) return
+  if (tasks.at(-1)?.action === action) tasks.at(-1).files.push(...files)
+  else tasks.push({ action, files })
+  deliverSoon()
+}
+function deliverSoon() {
+  clearTimeout(taskTimer)
+  if (pageReady && tasks.length) taskTimer = setTimeout(() => tasks.splice(0).forEach((t) => win.webContents.send("shell-action", t)), 400)
+}
+
+// The page's settings, kept here too for what happens before there is a page.
+const settingsFile = () => path.join(app.getPath("userData"), "settings.json")
+function savedSettings() {
+  try {
+    return JSON.parse(fs.readFileSync(settingsFile(), "utf8"))
+  } catch {
+    return null
+  }
+}
+
+let windowWanted = false
+function openWindow() {
+  if (windowWanted) return
+  windowWanted = true
+  app.whenReady().then(createWindow)
+}
+
+// Extracting from the Explorer menu starts at once, without a window. One is only opened for a job that
+// takes a while or needs an answer. The page then gets the tasks that are left and joins the running job.
+let early = null
+async function extractEarly() {
+  const settings = savedSettings()
+  if (!settings) return openWindow()
+  const { smart, keepOrigin, openAfter } = settings
+  let patience
+  try {
+    while (tasks.length && !windowWanted) {
+      const { action, files } = tasks[0]
+      patience ??= setTimeout(openWindow, Number(app.commandLine.getSwitchValue("patience") || 800))
+      const job = { archive: files[0], controller: new AbortController(), onProgress: null }
+      early = job
+      job.done = engine.extract(
+        { archive: job.archive, dest: path.dirname(job.archive), overwrite: "rename", smart, own: action === "folder", keepOrigin },
+        { signal: job.controller.signal, onProgress: (percent) => job.onProgress?.(percent) }
+      )
+      const dest = await job.done
+      if (windowWanted) return
+      early = null
+      files.shift()
+      if (files.length) continue
+      tasks.shift()
+      // From here on nothing is left for a window to show.
+      if (!tasks.length) patience = clearTimeout(patience)
+      if (openAfter) await app.whenReady().then(() => shell.openPath(dest))
+      // Explorer may still be starting the app for more of the selected files.
+      if (!tasks.length) await new Promise((resolve) => setTimeout(resolve, 400))
+    }
+  } catch {
+    // The page asks for the password or shows what went wrong.
+    return openWindow()
+  } finally {
+    clearTimeout(patience)
+  }
+  // Quitting before Electron has finished starting would leave the process hanging.
+  await app.whenReady()
+  if (tasks.length) return extractEarly()
+  if (windowWanted) return
+  app.releaseSingleInstanceLock()
+  app.quit()
+}
+function extract(p, ctx) {
+  const job = early
+  if (job?.archive !== p.archive || p.password) return engine.extract(p, ctx)
+  early = null
+  job.onProgress = ctx.onProgress
+  ctx.signal.addEventListener("abort", () => job.controller.abort())
+  return job.done
+}
 
 function overlay() {
   return { color: "#00000000", symbolColor: nativeTheme.shouldUseDarkColors ? "#fafafa" : "#18181b", height: TITLE_BAR }
 }
 
-const boundsFile = () => path.join(app.getPath("userData"), "window.json")
 // The size and place from last time, unless that screen is gone.
 function savedBounds() {
-  try {
-    const { x, y, width, height, maximized } = JSON.parse(fs.readFileSync(boundsFile(), "utf8"))
-    if (![x, y, width, height].every(Number.isInteger)) return {}
-    const area = screen.getDisplayMatching({ x, y, width, height }).workArea
-    const visible = x < area.x + area.width - 80 && x + width > area.x + 80 && y >= area.y - 10 && y < area.y + area.height - 80
-    return visible ? { x, y, width, height, maximized } : { maximized }
-  } catch {
-    return {}
-  }
+  const { x, y, width, height, maximized } = lastWindow()
+  if (![x, y, width, height].every(Number.isInteger)) return {}
+  const area = screen.getDisplayMatching({ x, y, width, height }).workArea
+  const visible = x < area.x + area.width - 80 && x + width > area.x + 80 && y >= area.y - 10 && y < area.y + area.height - 80
+  return visible ? { x, y, width, height, maximized } : { maximized }
+}
+
+let showTimer
+let startMaximized = false
+function showWindow() {
+  clearTimeout(showTimer)
+  if (win.isDestroyed() || win.isVisible()) return
+  // For the tests, so that their windows do not catch what the user is typing.
+  if (app.commandLine.hasSwitch("inactive")) win.showInactive()
+  else if (startMaximized) win.maximize()
+  else win.show()
 }
 
 function createWindow() {
+  nativeTheme.themeSource = savedSettings()?.theme ?? "system"
   const { maximized, ...bounds } = savedBounds()
   win = new BrowserWindow({
     width: 1080,
@@ -60,27 +183,88 @@ function createWindow() {
   })
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
   win.webContents.on("will-navigate", (e) => e.preventDefault())
-  win.once("ready-to-show", () => (maximized ? win.maximize() : win.show()))
-  win.on("close", () => {
+  startMaximized = Boolean(maximized)
+  win.once("ready-to-show", () => {
+    if (quiet) showTimer = setTimeout(showWindow, 500)
+    else showWindow()
+  })
+  win.on("close", (e) => {
+    // The opened copies are deleted with the app, so changes in them are asked about first.
+    if ([...opened.values()].some(isChanged)) {
+      e.preventDefault()
+      closing = true
+      askAboutChanges()
+      return
+    }
     try {
-      fs.writeFileSync(boundsFile(), JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized() }))
+      const now = win.getBounds()
+      const pixels = Math.round(now.width * now.height * screen.getDisplayMatching(now).scaleFactor ** 2)
+      fs.writeFileSync(boundsFile(), JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized(), pixels }))
     } catch {
       // Losing the window position is not worth stopping for.
     }
   })
-  win.on("focus", () => win.flashFrame(false))
+  // The app can be done before its window was ever shown.
+  win.on("closed", () => {
+    clearTimeout(showTimer)
+    clearTimeout(taskTimer)
+  })
+  win.on("focus", () => {
+    win.flashFrame(false)
+    askAboutChanges()
+  })
   win.loadFile(PAGE)
+}
+
+const lookOf = (file) => {
+  const s = fs.statSync(file, { throwIfNoEntry: false })
+  return s ? `${s.mtimeMs}|${s.size}` : null
+}
+function isChanged(o) {
+  const now = lookOf(o.file)
+  return now !== null && now !== o.look
+}
+function askAboutChanges() {
+  const news = [...opened].filter(([, o]) => !o.asking && isChanged(o))
+  for (const [, o] of news) o.asking = true
+  if (news.length) {
+    showWindow()
+    win.webContents.send("edited", news.map(([id, o]) => ({ id, name: path.basename(o.file), archive: o.archive })))
+  }
+}
+async function answerChange({ id, save }, ctx) {
+  const o = opened.get(id)
+  if (!o) return
+  const look = lookOf(o.file)
+  try {
+    if (save) await engine.replaceItem(o, ctx)
+    o.look = look
+  } catch (e) {
+    closing = false
+    throw e
+  } finally {
+    o.asking = false
+  }
+  if (closing && ![...opened.values()].some(isChanged)) setImmediate(() => win.close())
+}
+
+async function tempFolder(name) {
+  tempRoot ??= await fsp.mkdtemp(path.join(app.getPath("temp"), "dotori-open-"))
+  return fsp.mkdtemp(path.join(tempRoot, `${name}-`))
 }
 
 async function openItem({ archive, item, password }, ctx) {
   const nested = ARCHIVE.test(item)
   if (!nested && RUNNABLE.test(item)) throw new engine.EngineError("BLOCKED", "실행 파일은 바로 열 수 없습니다. 먼저 압축을 풀어 주세요.")
-  tempRoot ??= await fsp.mkdtemp(path.join(app.getPath("temp"), "dotori-open-"))
-  const dest = await fsp.mkdtemp(path.join(tempRoot, "item-"))
+  const dest = await tempFolder("item")
   const parent = path.win32.dirname(item)
   await engine.extract({ archive, items: [item], base: parent === "." ? "" : parent, dest, password }, ctx)
-  const file = path.join(dest, path.win32.basename(item))
+  const file = path.join(dest, engine.joined(path.win32.basename(item)))
   if (nested) return { archive: file }
+  const info = await engine.openArchive(archive, password)
+  // A joined name would be added next to the old one instead of replacing it.
+  if (info.writable && !isTemp(archive) && item === engine.joined(item))
+    opened.set(path.basename(dest), { archive, item, file, format: info.type, password: info.encrypted ? password : undefined, look: lookOf(file), asking: false })
   const failure = await shell.openPath(file)
   if (failure) throw new engine.EngineError("FAILED", "이 파일을 열 프로그램을 찾지 못했습니다.")
   return {}
@@ -94,15 +278,63 @@ async function transfer({ archive, items, base, files, dest, overwrite, move, ke
   if (move) await engine.remove({ archive, items, password }, ctx)
 }
 
+// Files being dragged out have to exist first, so they are extracted to a temporary folder.
+let ready = { key: "", files: [] }
+async function dragPrepare({ archive, items, base, keepOrigin, password }, ctx) {
+  const stat = await fsp.stat(archive)
+  const key = JSON.stringify([archive, stat.mtimeMs, stat.size, items, (await engine.openArchive(archive, password)).codepage])
+  if (ready.key === key && ready.files.every((f) => fs.existsSync(f))) return ready.files
+  const dest = await tempFolder("drag")
+  await engine.extract({ archive, items, base, dest, keepOrigin, password }, ctx)
+  const files = items.map((i) => path.join(dest, engine.joined(base ? i.slice(base.length + 1) : i))).filter((f) => fs.existsSync(f))
+  if (!files.length) throw new engine.EngineError("FAILED", "파일을 꺼내지 못했습니다. ‘압축 풀기’를 써 주세요.")
+  ready = { key, files }
+  return files
+}
+function startDrag({ files }) {
+  const icon = nativeImage.createFromPath(path.join(__dirname, "..", "public", "app.ico")).resize({ width: 32, height: 32 })
+  win.webContents.startDrag({ file: files[0], files, icon })
+}
+
+function decodeText(data) {
+  if (data[0] === 0xff && data[1] === 0xfe) return new TextDecoder("utf-16le").decode(data)
+  if (data[0] === 0xfe && data[1] === 0xff) return new TextDecoder("utf-16be").decode(data)
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(data)
+  } catch {
+    // Older Korean text files.
+    return new TextDecoder("euc-kr").decode(data)
+  }
+}
+async function preview({ archive, item, password }, ctx) {
+  const type = IMAGES[path.extname(item).slice(1).toLowerCase()]
+  const limit = (type ? 40 : 2) * 1024 * 1024
+  if (!archive && (await fsp.stat(item)).size > limit) throw new engine.EngineError("TOO_BIG", "미리 보기에는 너무 큰 파일입니다.")
+  const data = archive ? await engine.readItem({ archive, item, password, limit }, ctx) : await fsp.readFile(item)
+  return type ? { kind: "image", url: `data:${type};base64,${data.toString("base64")}` } : { kind: "text", text: decodeText(data) }
+}
+
 const isTemp = (file) => Boolean(tempRoot && engine.isInside(tempRoot, file))
 
 const handlers = {
-  initial: async () => ({
-    path: pathFromArgs(process.argv),
-    home: app.getPath("desktop"),
-    engine: await engine.engineInfo().catch(() => null),
-    mica: MICA,
-  }),
+  initial: async () => {
+    const info = await engine.engineInfo().catch(() => null)
+    pageReady = true
+    deliverSoon()
+    return {
+      path: startPath,
+      home: app.getPath("desktop"),
+      folder: first.action && first.files.length ? path.dirname(first.files[0]) : null,
+      engine: info,
+      mica: MICA,
+    }
+  },
+  getEngine: () => shell.openExternal("https://www.7-zip.org/"),
+  showWindow,
+  // Closes the app again if it was only started to extract from the menu.
+  menuDone: () => {
+    if (quiet && !tasks.length) setImmediate(() => win.isDestroyed() || win.close())
+  },
   listDir: ({ dir }) => engine.listDir(dir),
   resolve: async ({ target }) => {
     const stat = await fsp.stat(target).catch(() => null)
@@ -112,6 +344,11 @@ const handlers = {
     const info = await engine.openArchive(file, password)
     return isTemp(file) ? { ...info, writable: false } : info
   },
+  setCodepage: (p) => engine.setCodepage(p),
+  preview,
+  dragPrepare,
+  startDrag,
+  answerChange,
   openFile: async ({ file }) => {
     if (await shell.openPath(file)) throw new engine.EngineError("FAILED", "이 파일을 열 프로그램을 찾지 못했습니다.")
   },
@@ -128,10 +365,26 @@ const handlers = {
     nativeTheme.themeSource = theme
     win.setTitleBarOverlay(overlay())
   },
+  saveSettings: async (settings) => {
+    if (JSON.stringify(savedSettings()) !== JSON.stringify(settings)) await fsp.writeFile(settingsFile(), JSON.stringify(settings))
+  },
   setMica: ({ on }) => MICA && win.setBackgroundMaterial(on ? "mica" : "none"),
-  extract: (p, ctx) => engine.extract(p, ctx),
+  extract,
   add: (p, ctx) => engine.add(p, ctx),
   remove: (p, ctx) => engine.remove(p, ctx),
+  repair: (p, ctx) => engine.repair(p, ctx),
+  // Only after everything in it was unpacked. All parts go together, and they can be taken back out of the bin.
+  trashArchive: async ({ file }) => {
+    for (const part of await engine.partsOf(file)) await shell.trashItem(part)
+  },
+  passwords: () => passwords.names(),
+  revealPassword: ({ id }) => passwords.reveal(id),
+  addPassword: ({ name, password }) => passwords.add(name, password),
+  removePassword: ({ id }) => passwords.remove(id),
+  tryPasswords: async ({ file }, ctx) => {
+    const saved = await passwords.all().catch(() => [])
+    return saved.length ? engine.matchPassword({ archive: file, passwords: saved }, ctx) : null
+  },
   test: (p, ctx) => engine.test(p, ctx),
   hash: (p, ctx) => engine.hash(p, ctx),
   transfer,
@@ -173,18 +426,33 @@ nativeTheme.on("updated", () => win && !win.isDestroyed() && win.setTitleBarOver
 
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
+  if (first.action) collect(first.action, first.files)
   app.on("second-instance", (_e, argv) => {
-    if (!win) return
+    const { action, files } = readArgs(argv)
+    if (action) collect(action, files)
+    if (!action) quiet = false
+    if (!win) {
+      if (!action) startPath = files[0] ?? startPath
+      if (action !== "here" && action !== "folder") openWindow()
+      return
+    }
+    if (win.isDestroyed()) return
+    if (!action) showWindow()
     if (win.isMinimized()) win.restore()
-    win.focus()
-    const target = argv.slice(1).find((a) => !a.startsWith("-") && path.isAbsolute(a) && fs.existsSync(a) && fs.statSync(a).isFile() && !/electron\.exe$/i.test(a))
-    if (target) win.webContents.send("open-path", target)
+    if (win.isVisible() && !app.commandLine.hasSwitch("inactive")) win.focus()
+    if (!action && files.length) win.webContents.send("open-path", files[0])
   })
   // Reading the archive starts right away, so the list is ready by the time the window can show it.
+  if (quiet && first.files.length) extractEarly()
+  else openWindow()
   engine.engineInfo().catch(() => {})
-  const first = pathFromArgs(process.argv)
-  if (first && fs.statSync(first).isFile()) engine.openArchive(first).catch(() => {})
-  app.whenReady().then(createWindow)
+  if (first.files.length && !first.action && fs.statSync(first.files[0]).isFile()) engine.openArchive(first.files[0]).catch(() => {})
   app.on("window-all-closed", () => app.quit())
-  app.on("quit", () => tempRoot && fs.rmSync(tempRoot, { recursive: true, force: true }))
+  app.on("quit", () => {
+    try {
+      if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true })
+    } catch {
+      // Another program still has one of the files open. Windows clears the temporary folder later.
+    }
+  })
 }

@@ -29,7 +29,16 @@ const out = path.join(root, "release", "Dotori-win32-x64")
 fs.rmSync(out, { recursive: true, force: true })
 fs.renameSync(built, out)
 for (const file of fs.readdirSync(path.join(out, "locales"))) if (!/^(ko|en-US)\.pak$/.test(file)) fs.rmSync(path.join(out, "locales", file))
-// Only WebGPU needs this 25 MB file, and the app does not use WebGPU.
-fs.rmSync(path.join(out, "dxcompiler.dll"), { force: true })
+// The engine, taken unchanged from the 7-Zip installed on this PC, together with its license.
+const sevenZip = path.join(process.env.ProgramFiles, "7-Zip")
+for (const file of ["7z.exe", "7z.dll", "7z.sfx", "License.txt"]) {
+  fs.mkdirSync(path.join(out, "resources", "7-zip"), { recursive: true })
+  fs.copyFileSync(path.join(sevenZip, file), path.join(out, "resources", "7-zip", file))
+}
+fs.copyFileSync(path.join(root, "electron", "alzip", "LICENSE.txt"), path.join(out, "resources", "alzip-license.txt"))
+// Explorer shows this for .zip files. It cannot read icons inside app.asar.
+fs.copyFileSync(path.join(root, "public", "zip-file.ico"), path.join(out, "resources", "zip-file.ico"))
+// Only WebGPU and WebGL need these 31 MB, and the app uses neither.
+for (const file of ["dxcompiler.dll", "vk_swiftshader.dll", "vk_swiftshader_icd.json", "vulkan-1.dll"]) fs.rmSync(path.join(out, file), { force: true })
 fs.rmSync(stage, { recursive: true, force: true })
 console.log(path.relative(root, out))

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react"
 import { flushSync } from "react-dom"
 import {
   ArchiveIcon,
@@ -56,9 +56,10 @@ type Props = {
   onPick: (row: Row, mode: "one" | "toggle" | "range") => void
   onPickAll: (all: boolean) => void
   onOpen: (row: Row) => void
+  onDragOut?: (row: Row, e: DragEvent) => void
 }
 
-export function FileTable({ rows, resetKey, inArchive, selected, cursor, sort, onSort, onPick, onPickAll, onOpen }: Props) {
+export function FileTable({ rows, resetKey, inArchive, selected, cursor, sort, onSort, onPick, onPickAll, onOpen, onDragOut }: Props) {
   const table = useRef<HTMLTableElement>(null)
   const [range, setRange] = useState({ from: 0, count: 40 })
   const [pitch, setPitch] = useState(ROW)
@@ -158,6 +159,8 @@ export function FileTable({ rows, resetKey, inArchive, selected, cursor, sort, o
               onClick={(e) => onPick(row, e.shiftKey ? "range" : e.ctrlKey ? "toggle" : "one")}
               onContextMenu={() => !isSelected && onPick(row, "one")}
               onDoubleClick={() => onOpen(row)}
+              draggable={Boolean(onDragOut)}
+              onDragStart={(e) => onDragOut?.(row, e)}
             >
               <TableCell className="pl-4" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
                 <Checkbox aria-label={`${row.name} 선택`} checked={isSelected} onCheckedChange={() => onPick(row, "toggle")} />

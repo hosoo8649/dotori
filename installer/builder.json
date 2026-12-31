@@ -1,0 +1,21 @@
+{
+  "appId": "Dotori",
+  "productName": "도토리",
+  "directories": { "output": "release", "buildResources": "installer" },
+  "win": { "target": "nsis", "executableName": "Dotori", "icon": "public/app.ico" },
+  "nsis": {
+    "oneClick": true,
+    "perMachine": false,
+    "include": "installer/installer.nsh",
+    "artifactName": "Dotori-Setup-${version}.${ext}",
+    "installerIcon": "public/app.ico",
+    "uninstallerIcon": "public/app.ico",
+    "installerLanguages": ["ko_KR"],
+    "language": "1042",
+    "createDesktopShortcut": false,
+    "shortcutName": "도토리",
+    "uninstallDisplayName": "도토리",
+    "differentialPackage": false
+  },
+  "publish": null
+}

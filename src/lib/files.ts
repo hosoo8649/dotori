@@ -22,8 +22,13 @@ export type Place = { kind: "disk"; dir: string } | { kind: "archive"; file: str
 export type SortKey = "name" | "size" | "packed" | "modified" | "method"
 export type Sort = { key: SortKey; desc: boolean }
 
-const ARCHIVE = /\.(zip|zipx|7z|rar|tar|gz|tgz|bz2|tbz2?|xz|txz|zst|tzst|br|lz4|lz5|liz|lz|cab|wim|esd|arj|lzh|lha|z|cpio|rpm|deb|iso|img|vhdx?|vmdk|001)$/i
+const ARCHIVE = /\.(zip|zipx|7z|rar|tar|gz|tgz|bz2|tbz2?|xz|txz|zst|tzst|br|lz4|lz5|liz|lz|cab|wim|esd|arj|lzh|lha|z|cpio|rpm|deb|iso|img|vhdx?|vmdk|alz|egg|001)$/i
 export const isArchive = (name: string) => ARCHIVE.test(name)
+export const isZip = (name: string) => /\.zipx?$/i.test(name)
+const PREVIEW = /\.(png|jpe?g|gif|webp|bmp|svg|ico|avif|txt|md|csv|tsv|log|ini|cfg|conf|json|xml|ya?ml|toml|html?|css|js|jsx|ts|tsx|py|java|c|h|cpp|cs|go|rs|sh|sql|srt|smi)$/i
+export const canPreview = (row: Row) => !row.folder && PREVIEW.test(row.name)
+// Macs store Hangul as separate letters.
+const joined = (name: string) => name.normalize("NFC")
 
 export const baseName = (p: string) => p.replace(/\\+$/, "").split("\\").at(-1) || p
 export const parentDir = (p: string) => {
@@ -53,7 +58,7 @@ export function archiveRows(archive: Archive, inner: string): Row[] {
     const isSelf = cut < 0
     let row = rows.get(name)
     if (!row) {
-      row = { ...e, path: prefix + name, name, folder: !isSelf || e.folder, files: null }
+      row = { ...e, path: prefix + name, name: joined(name), folder: !isSelf || e.folder, files: null }
       if (row.folder) Object.assign(row, { size: 0, packed: 0, files: 0, crc: null, method: null, encrypted: false })
       if (!isSelf) Object.assign(row, { modified: null, created: null, attributes: null, comment: null })
       rows.set(name, row)
@@ -77,9 +82,9 @@ export function searchBelow(archive: Archive, inner: string, text: string): Row[
   for (const e of archive.entries) {
     const cut = e.path.lastIndexOf("\\")
     if (cut < prefix.length || !e.path.startsWith(prefix)) continue
-    const name = e.path.slice(cut + 1)
+    const name = joined(e.path.slice(cut + 1))
     if (!name.toLowerCase().includes(text)) continue
-    found.push({ ...e, name, where: e.path.slice(prefix.length, cut), files: null, ...(e.folder && { size: null, packed: null, method: null, crc: null }) })
+    found.push({ ...e, name, where: joined(e.path.slice(prefix.length, cut)), files: null, ...(e.folder && { size: null, packed: null, method: null, crc: null }) })
   }
   return found
 }

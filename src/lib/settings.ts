@@ -17,7 +17,10 @@ export function useSettings(micaAvailable: boolean) {
   const [dark, setDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches)
   const mica = settings.mica && micaAvailable
 
-  useEffect(() => localStorage.setItem("settings", JSON.stringify(settings)), [settings])
+  useEffect(() => {
+    localStorage.setItem("settings", JSON.stringify(settings))
+    void call("saveSettings", settings)
+  }, [settings])
   useEffect(() => void call("setTheme", { theme: settings.theme }), [settings.theme])
   useEffect(() => {
     void call("setMica", { on: mica })
