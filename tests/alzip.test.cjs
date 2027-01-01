@@ -70,7 +70,8 @@ test("passwords: missing, wrong, right, and picked from saved ones", async () =>
     const dest = at(`locked-${name}`)
     await assert.rejects(engine.extract({ archive, dest }), (e) => e.code === "PASSWORD_REQUIRED", name)
     await assert.rejects(engine.extract({ archive, dest, password: "nope" }), (e) => e.code === "WRONG_PASSWORD", name)
-    assert.deepEqual(fs.readdirSync(dest), [], `${name} left files behind`)
+    assert.ok(!fs.existsSync(dest), `${name} left files behind`)
+    assert.ok(!fs.readdirSync(root).some((n) => n.startsWith(".dotori-")), `${name} left files behind`)
     assert.equal(await engine.matchPassword({ archive, passwords: ["a", "암호", PASSWORD, "b"] }), PASSWORD, name)
     assert.equal(await engine.matchPassword({ archive, passwords: ["a", "b"] }), null, name)
   }

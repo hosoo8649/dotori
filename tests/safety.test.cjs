@@ -212,7 +212,7 @@ test("Explorer menu: the parts of a split archive are unpacked once", async () =
 })
 
 test("Explorer menu: the same command again is done again, also for a split archive", async () => {
-  const folders = () => fs.readdirSync(at("나눔")).filter((n) => !n.includes(".7z")).length
+  const folders = () => fs.readdirSync(at("나눔")).filter((n) => !n.includes(".7z") && !n.startsWith(".dotori-")).length
   const before = folders()
   for (const more of [1, 2]) {
     await start("profile", "--extract-folder", at("나눔", "묶음.7z.001"))
@@ -226,7 +226,7 @@ test("Explorer menu: a second command during a long one is done too, and then th
   for (const n of ["하나", "둘"]) await engine.add({ archive: at("차례", `${n}.zip`), files: [put(at(`${n}.bin`), crypto.randomBytes(150e6)), at("메모.txt")], format: "zip", level: 1 })
   const first = start("menu", "--patience=1", "--extract-folder", at("차례", "하나.zip"))
   // The window has taken over by the time the second one comes.
-  while (!fs.existsSync(at("차례", "하나"))) await new Promise((r) => setTimeout(r, 20))
+  while (!fs.readdirSync(at("차례")).some((n) => n.startsWith(".dotori-"))) await new Promise((r) => setTimeout(r, 20))
   await Promise.all([first, start("menu", "--extract-folder", at("차례", "둘.zip"))])
   for (const n of ["하나", "둘"]) assert.equal(fs.statSync(at("차례", n, `${n}.bin`)).size, 150e6, n)
 })
