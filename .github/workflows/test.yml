@@ -1,0 +1,58 @@
+name: test
+on:
+  push:
+    branches: ["fix/**", "feature/**", main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  places:
+    strategy:
+      fail-fast: false
+      matrix:
+        place: [PC, FAT, EXFAT, NET]
+    name: all tests on ${{ matrix.place }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run build
+      - run: ./.github/drives.ps1
+      - name: Files go to the place that is tested
+        if: matrix.place != 'PC'
+        run: '"DOTORI_TEST_DIR=$((Get-Item "env:DOTORI_${{ matrix.place }}").Value)" | Out-File $env:GITHUB_ENV -Append'
+      - run: node --test tests/engine.test.cjs tests/repair.test.cjs tests/passwords.test.cjs
+      - if: always()
+        run: node --test --test-concurrency=1 tests/safety.test.cjs tests/ui.test.cjs
+  drives:
+    name: full disk, 4 GB files, network folder
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run build
+      - run: ./.github/drives.ps1
+      - run: node --test tests/drives.test.cjs
+      - if: always()
+        run: node --test tests/network.test.cjs
+  mouse:
+    name: dragging with the mouse
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run build
+      - run: node --test tests/mouse.test.cjs
+        env: { DOTORI_MOUSE: 1, SHOTS: "${{ runner.temp }}\\shots" }
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: mouse, path: "${{ runner.temp }}\\shots", if-no-files-found: ignore }

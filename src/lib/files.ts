@@ -31,8 +31,15 @@ export const canPreview = (row: Row) => !row.folder && PREVIEW.test(row.name)
 const joined = (name: string) => name.normalize("NFC")
 
 export const baseName = (p: string) => p.replace(/\\+$/, "").split("\\").at(-1) || p
+// The top of a path: C: or, in a network folder, \\server\share, which has nothing above it that could be opened.
+const TOP = /^(\\\\[^\\]+\\[^\\]+|[^\\]+)/
+export const stepsOf = (p: string) => {
+  const top = p.match(TOP)?.[0] ?? ""
+  return [top, ...p.slice(top.length).split("\\")].filter(Boolean)
+}
 export const parentDir = (p: string) => {
   const trimmed = p.replace(/\\+$/, "")
+  if (trimmed.startsWith("\\\\") && stepsOf(trimmed).length < 2) return ""
   const at = trimmed.lastIndexOf("\\")
   if (at < 0) return ""
   const parent = trimmed.slice(0, at)

@@ -13,7 +13,7 @@ const read = (...p) => fs.readFileSync(at(...p), "utf8")
 const code = (c) => (e) => e.code === c
 
 before(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "dotori-test-"))
+  root = fs.mkdtempSync(path.join(process.env.DOTORI_TEST_DIR || os.tmpdir(), "dotori-test-"))
   fs.mkdirSync(at("src", "새 폴더", "하위"), { recursive: true })
   fs.writeFileSync(at("src", "root.txt"), "root")
   fs.writeFileSync(at("src", "새 폴더", "안녕.txt"), "안녕하세요")

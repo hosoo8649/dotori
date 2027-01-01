@@ -11,8 +11,11 @@ const engine = require("../electron/engine.cjs")
 const oldZip = require("./old-zip.cjs")
 
 const SHOTS = process.env.SHOTS
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "dotori-ui-"))
+const root = fs.mkdtempSync(path.join(process.env.DOTORI_TEST_DIR || os.tmpdir(), "dotori-ui-"))
+const profiles = fs.mkdtempSync(path.join(os.tmpdir(), "dotori-profile-"))
 const at = (...p) => path.join(root, ...p)
+// The app keeps its own data on this PC, wherever the files are.
+const own = (...p) => path.join(profiles, ...p)
 const problems = []
 let app, page
 
@@ -27,7 +30,7 @@ const tool = (name) => page.getByRole("toolbar").getByRole("button", { name, exa
 const dialog = () => page.getByRole("dialog")
 const toast = (text) => page.locator("[data-sonner-toast]").filter({ hasText: text }).first().waitFor({ timeout: 8000 })
 const goTo = async (target) => {
-  await page.getByTitle(/^([A-Z]:\\|내 PC)/).first().click({ position: { x: 5, y: 5 } })
+  await page.getByTitle(/^([A-Z]:\\|\\\\|내 PC)/).first().click({ position: { x: 5, y: 5 } })
   await page.getByLabel("경로", { exact: true }).fill(target)
   await page.keyboard.press("Enter")
 }
@@ -50,9 +53,9 @@ before(async () => {
   fs.writeFileSync(path.join(dir, "2026", "C사 인터뷰.docx"), crypto.randomBytes(90000))
   await engine.add({ archive: at("고객사례 pdf.zip"), files: [dir], format: "zip" })
   await engine.add({ archive: at("잠김.7z"), files: [path.join(dir, "안내.txt")], format: "7z", password: "pw", encryptNames: true })
-  fs.mkdirSync(at("profile"))
-  fs.writeFileSync(at("profile", "window.json"), JSON.stringify({ x: 60, y: 50, width: 1100, height: 720, maximized: false }))
-  app = await _electron.launch({ colorScheme: null, args: [path.join(__dirname, ".."), `--user-data-dir=${at("profile")}`, "--inactive", at("고객사례 pdf.zip")] })
+  fs.mkdirSync(own("profile"))
+  fs.writeFileSync(own("profile", "window.json"), JSON.stringify({ x: 60, y: 50, width: 1100, height: 720, maximized: false }))
+  app = await _electron.launch({ colorScheme: null, args: [path.join(__dirname, ".."), `--user-data-dir=${own("profile")}`, "--inactive", at("고객사례 pdf.zip")] })
   page = await app.firstWindow()
   page.setDefaultTimeout(8000)
   page.on("console", (m) => ["error", "warning"].includes(m.type()) && problems.push(m.text()))
@@ -66,6 +69,7 @@ before(async () => {
 after(async () => {
   await app?.close()
   fs.rmSync(root, { recursive: true, force: true })
+  fs.rmSync(profiles, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 })
 
 test("opens the archive given on start and browses into it", async () => {
@@ -221,7 +225,7 @@ test("repairs broken names of an old archive", async () => {
 // What the Explorer menu does: the app is started again with a command and one file.
 const start = (profile, ...args) => {
   const { ELECTRON_RUN_AS_NODE, ...env } = process.env
-  const child = spawn(require("electron"), [path.join(__dirname, ".."), `--user-data-dir=${at(profile)}`, "--inactive", ...args], { env, stdio: "ignore" })
+  const child = spawn(require("electron"), [path.join(__dirname, ".."), `--user-data-dir=${own(profile)}`, "--inactive", ...args], { env, stdio: "ignore" })
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => (child.kill(), reject(new Error("the app did not close by itself"))), 15000)
     child.on("exit", (code) => (clearTimeout(timer), resolve(code)))
@@ -246,13 +250,13 @@ test("Explorer menu: extracts and closes by itself", async () => {
   await start("menu-profile", "--extract-here", at("메뉴", "둘.zip"))
   assert.deepEqual(fs.readdirSync(at("메뉴", "둘")).sort(), ["일본 자료.zip", "추가.txt"])
   // Without a window from the second time on, when the settings are known.
-  fs.rmSync(at("menu-profile", "window.json"))
+  fs.rmSync(own("menu-profile", "window.json"))
   await start("menu-profile", "--extract-folder", at("메뉴", "둘.zip"))
   assert.ok(fs.existsSync(at("메뉴", "둘_1", "추가.txt")))
-  assert.ok(!fs.existsSync(at("menu-profile", "window.json")))
+  assert.ok(!fs.existsSync(own("menu-profile", "window.json")))
   // When the window comes while the job is running, it joins in instead of extracting again.
   await start("menu-profile", "--patience=1", "--extract-folder", at("메뉴", "둘.zip"))
-  assert.ok(fs.existsSync(at("menu-profile", "window.json")))
+  assert.ok(fs.existsSync(own("menu-profile", "window.json")))
   assert.deepEqual(fs.readdirSync(at("메뉴")).sort(), ["둘", "둘.zip", "둘_1", "둘_2"])
 })
 
@@ -262,7 +266,7 @@ test("Explorer menu: several archives at once, and one that needs a password", a
   await Promise.all(names.map((n) => start("menu-profile", "--extract-here", at("메뉴", `${n}.zip`))))
   for (const n of names) assert.deepEqual(fs.readdirSync(at("메뉴", n)).sort(), ["일본 자료.zip", "추가.txt"], n)
   await engine.add({ archive: at("메뉴", "비밀.7z"), files: [at("추가.txt")], format: "7z", password: "pw", encryptNames: true })
-  const second = await _electron.launch({ args: [path.join(__dirname, ".."), `--user-data-dir=${at("menu-profile")}`, "--inactive", "--extract-folder", at("메뉴", "비밀.7z")] })
+  const second = await _electron.launch({ args: [path.join(__dirname, ".."), `--user-data-dir=${own("menu-profile")}`, "--inactive", "--extract-folder", at("메뉴", "비밀.7z")] })
   const closed = second.waitForEvent("close")
   const ask = (await second.firstWindow()).getByRole("dialog")
   await ask.getByLabel("암호", { exact: true }).fill("pw")
@@ -364,7 +368,7 @@ test("saved passwords: kept locked, used without asking, shown and deleted", asy
   await button("하나.7z 보기").click()
   await dialog().getByText("첫 암호").waitFor()
   await shot("16-passwords")
-  const stored = fs.readFileSync(at("profile", "passwords.dat"))
+  const stored = fs.readFileSync(own("profile", "passwords.dat"))
   for (const word of ["second", "첫 암호", "회사"]) assert.ok(!stored.includes(word))
   await page.keyboard.press("Escape")
   // Asked for only when a file is unpacked, because the names in a ZIP are not locked.

@@ -13,13 +13,13 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { baseName, type Place } from "@/lib/files"
+import { baseName, stepsOf, type Place } from "@/lib/files"
 
 type Crumb = { label: string; place: Place; archive?: boolean }
 
 function crumbs(place: Place): Crumb[] {
   const full = place.kind === "disk" ? place.dir : place.file
-  const parts = full.split("\\").filter(Boolean)
+  const parts = stepsOf(full)
   const list: Crumb[] = [{ label: "내 PC", place: { kind: "disk", dir: "" } }]
   parts.forEach((label, i) => {
     const path = i === 0 ? `${label}\\` : parts.slice(0, i + 1).join("\\")

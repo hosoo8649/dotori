@@ -6,7 +6,7 @@ const path = require("node:path")
 const engine = require("../electron/engine.cjs")
 const passwordStore = require("../electron/passwords.cjs")
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "dotori-pw-"))
+const root = fs.mkdtempSync(path.join(process.env.DOTORI_TEST_DIR || os.tmpdir(), "dotori-pw-"))
 const at = (name) => path.join(root, name)
 after(() => fs.rmSync(root, { recursive: true, force: true }))
 const box = { lock: (text) => Buffer.from(text).map((b) => b ^ 0x5a), unlock: (data) => Buffer.from(data.map((b) => b ^ 0x5a)).toString() }

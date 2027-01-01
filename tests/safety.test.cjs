@@ -12,8 +12,11 @@ const oldZip = require("./old-zip.cjs")
 
 const SHOTS = process.env.SHOTS
 const APP = path.join(__dirname, "..")
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "dotori-safe-"))
+const root = fs.mkdtempSync(path.join(process.env.DOTORI_TEST_DIR || os.tmpdir(), "dotori-safe-"))
+const profiles = fs.mkdtempSync(path.join(os.tmpdir(), "dotori-profile-"))
 const at = (...p) => path.join(root, ...p)
+// The app keeps its own data on this PC, wherever the files are.
+const own = (...p) => path.join(profiles, ...p)
 const put = (file, data) => {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, data)
@@ -27,7 +30,7 @@ const shot = async (name) => {
   await page.screenshot({ path: path.join(SHOTS, `${name}.png`) })
 }
 const launch = async (profile, ...args) => {
-  const opened = await _electron.launch({ args: [APP, `--user-data-dir=${at(profile)}`, "--inactive", ...args] })
+  const opened = await _electron.launch({ args: [APP, `--user-data-dir=${own(profile)}`, "--inactive", ...args] })
   const first = await opened.firstWindow()
   first.setDefaultTimeout(8000)
   return [opened, first]
@@ -35,7 +38,7 @@ const launch = async (profile, ...args) => {
 // Starts the app the way Explorer does and waits until that process has ended.
 const start = (profile, ...args) =>
   new Promise((resolve, reject) => {
-    const child = spawn(require("electron"), [APP, `--user-data-dir=${at(profile)}`, "--inactive", ...args])
+    const child = spawn(require("electron"), [APP, `--user-data-dir=${own(profile)}`, "--inactive", ...args])
     const timer = setTimeout(() => (child.kill(), reject(new Error(`still running: ${args}`))), 20000)
     child.on("exit", () => (clearTimeout(timer), resolve()))
   })
@@ -45,7 +48,7 @@ const dialog = () => page.getByRole("dialog")
 const alert = () => page.getByRole("alertdialog")
 const message = (text) => page.locator("[data-sonner-toast]").filter({ hasText: text }).first()
 const goTo = async (target) => {
-  await page.getByTitle(/^([A-Z]:\\|내 PC)/).first().click({ position: { x: 5, y: 5 } })
+  await page.getByTitle(/^([A-Z]:\\|\\\\|내 PC)/).first().click({ position: { x: 5, y: 5 } })
   await page.getByLabel("경로", { exact: true }).fill(target)
   await page.keyboard.press("Enter")
 }
@@ -72,6 +75,7 @@ before(async () => {
 after(async () => {
   await app?.close().catch(() => {})
   fs.rmSync(root, { recursive: true, force: true })
+  fs.rmSync(profiles, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 })
 
 test("changes to a file from an archive that cannot be written are saved somewhere else", async () => {

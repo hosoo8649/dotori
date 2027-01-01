@@ -13,7 +13,7 @@ const NAMES = ["가나다.txt", "그림.bin", "보고서.txt", "빈 파일.txt"]
 const sum = (file) => crypto.createHash("sha1").update(fs.readFileSync(file)).digest("hex")
 
 before(async () => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "dotori-repair-"))
+  root = fs.mkdtempSync(path.join(process.env.DOTORI_TEST_DIR || os.tmpdir(), "dotori-repair-"))
   fs.mkdirSync(at("원본", "폴더"), { recursive: true })
   fs.writeFileSync(at("원본", NAMES[0]), "가나다라마바사\n".repeat(3000))
   fs.writeFileSync(at("원본", NAMES[1]), crypto.randomBytes(300000))
