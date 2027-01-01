@@ -84,7 +84,9 @@ test("opens the archive given on start and browses into it", async () => {
   await shot("2-folder")
 })
 
-test("comes back at the size and place it was closed", async () => {
+test("comes back at the size and place it was closed", async (t) => {
+  const { width, height } = await app.evaluate(({ screen }) => screen.getPrimaryDisplay().workAreaSize)
+  if (width < 1160 || height < 770) return t.skip("the screen is too small")
   const bounds = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getNormalBounds())
   assert.deepEqual(bounds, { x: 60, y: 50, width: 1100, height: 720 })
 })
@@ -234,13 +236,19 @@ const start = (profile, ...args) => {
 
 test("uses the graphics card only after a very large window", async () => {
   for (const [pixels, card] of [[2e6, false], [8e6, true]]) {
-    fs.mkdirSync(at(`card-${card}`))
-    fs.writeFileSync(at(`card-${card}`, "window.json"), JSON.stringify({ x: 60, y: 50, width: 900, height: 600, maximized: false, pixels }))
-    const second = await _electron.launch({ args: [path.join(__dirname, ".."), `--user-data-dir=${at(`card-${card}`)}`, "--inactive", at("원본")] })
-    await (await second.firstWindow()).locator("tr[data-row]").first().waitFor()
-    assert.equal(await second.evaluate(({ app: a }) => a.isHardwareAccelerationEnabled()), card)
-    await second.close()
-    assert.ok(JSON.parse(fs.readFileSync(at(`card-${card}`, "window.json"), "utf8")).pixels > 400000)
+    fs.mkdirSync(own(`card-${card}`))
+    fs.writeFileSync(own(`card-${card}`, "window.json"), JSON.stringify({ x: 60, y: 50, width: 900, height: 600, maximized: false, pixels }))
+    const second = await _electron.launch({ args: [path.join(__dirname, ".."), `--user-data-dir=${own(`card-${card}`)}`, "--inactive", at("원본")] })
+    try {
+      const first = await second.firstWindow()
+      await first.locator("tr[data-row]").first().waitFor({ timeout: 15000 }).catch(async (e) => {
+        throw new Error(`card ${card}: ${await first.evaluate(() => `${document.visibilityState} ${document.body.innerText.slice(0, 300)}`)} ${JSON.stringify(await second.evaluate(({ app: a }) => a.getGPUFeatureStatus()))}`, { cause: e })
+      })
+      assert.equal(await second.evaluate(({ app: a }) => a.isHardwareAccelerationEnabled()), card)
+    } finally {
+      await second.close()
+    }
+    assert.ok(JSON.parse(fs.readFileSync(own(`card-${card}`, "window.json"), "utf8")).pixels > 400000)
   }
 })
 

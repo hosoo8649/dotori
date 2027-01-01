@@ -137,9 +137,13 @@ test("other ways of packing are checked by the engine", async () => {
   }
 })
 
-test("the mark of a downloaded file goes along, and names do not collide", async () => {
+test("the mark of a downloaded file goes along, and names do not collide", async (t) => {
   fs.writeFileSync(at("web.zip"), good())
-  fs.writeFileSync(`${at("web.zip")}:Zone.Identifier`, "[ZoneTransfer]\r\nZoneId=3\r\n")
+  try {
+    fs.writeFileSync(`${at("web.zip")}:Zone.Identifier`, "[ZoneTransfer]\r\nZoneId=3\r\n")
+  } catch {
+    return t.skip("not an NTFS drive")
+  }
   const [a, b] = [await engine.repair({ archive: at("web.zip") }), await engine.repair({ archive: at("web.zip") })]
   assert.match(fs.readFileSync(`${a.archive}:Zone.Identifier`, "utf8"), /ZoneId=3/)
   assert.deepEqual([a, b].map((r) => path.basename(r.archive)), ["web (복구됨).zip", "web (복구됨)_1.zip"])

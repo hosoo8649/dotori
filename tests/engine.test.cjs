@@ -7,13 +7,29 @@ const path = require("node:path")
 const engine = require("../electron/engine.cjs")
 const oldZip = require("./old-zip.cjs")
 
+// The files of the tests can be put on another drive. Not every drive knows rights, marks of downloads and links.
+const TMP = process.env.DOTORI_TEST_DIR || os.tmpdir()
+const can = (job) => {
+  const dir = fs.mkdtempSync(path.join(TMP, "dotori-can-"))
+  try {
+    job(dir)
+    return true
+  } catch {
+    return false
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+const noNtfs = !can((dir) => fs.writeFileSync(path.join(dir, "a:b"), "")) && "not an NTFS drive"
+const noLinks = !can((dir) => fs.symlinkSync(dir, path.join(dir, "link"), "junction")) && "no links to folders here"
+
 let root
 const at = (...p) => path.join(root, ...p)
 const read = (...p) => fs.readFileSync(at(...p), "utf8")
 const code = (c) => (e) => e.code === c
 
 before(() => {
-  root = fs.mkdtempSync(path.join(process.env.DOTORI_TEST_DIR || os.tmpdir(), "dotori-test-"))
+  root = fs.mkdtempSync(path.join(TMP, "dotori-test-"))
   fs.mkdirSync(at("src", "새 폴더", "하위"), { recursive: true })
   fs.writeFileSync(at("src", "root.txt"), "root")
   fs.writeFileSync(at("src", "새 폴더", "안녕.txt"), "안녕하세요")
@@ -154,7 +170,7 @@ test("smart extraction makes a folder only when it is needed", async () => {
   assert.deepEqual(fs.readdirSync(at("smart1")), ["새 폴더"])
 })
 
-test("files from a downloaded archive keep the download mark", async () => {
+test("files from a downloaded archive keep the download mark", { skip: noNtfs }, async () => {
   const archive = await make("web.zip")
   fs.writeFileSync(`${archive}:Zone.Identifier`, "[ZoneTransfer]\r\nZoneId=3\r\n")
   await engine.extract({ archive, dest: at("motw") })
@@ -441,7 +457,8 @@ test("unpacking that is stopped leaves no file behind and the old files as they 
   fs.writeFileSync(path.join(dir, "큰.bin"), "mine")
   for (const overwrite of ["rename", "overwrite"]) {
     const ctl = new AbortController()
-    const watch = setInterval(() => tree(dir).some((n) => n.startsWith(".dotori-") && n.endsWith(".bin")) && ctl.abort(), 2)
+    const unpacking = () => fs.readdirSync(dir).some((n) => n.startsWith(".dotori-") && fs.existsSync(path.join(dir, n, "0", "큰.bin")))
+    const watch = setInterval(() => unpacking() && ctl.abort(), 2)
     await assert.rejects(engine.extract({ archive, dest: dir, overwrite }, { signal: ctl.signal }), code("CANCELLED"))
     clearInterval(watch)
     assert.deepEqual(tree(dir), ["큰.bin"])
@@ -470,7 +487,7 @@ test("a damaged file does not cost the others", async () => {
   }
 })
 
-test("a folder that is a link to another folder takes files like any other", async () => {
+test("a folder that is a link to another folder takes files like any other", { skip: noLinks }, async () => {
   const archive = await make("link.zip")
   fs.mkdirSync(at("진짜", "새 폴더"), { recursive: true })
   fs.mkdirSync(at("연결된 곳"))
@@ -511,11 +528,12 @@ test("a self-extracting archive in parts: its own name comes back, and its parts
 test("a TAR that starts every name with ./ gets its own folder when it needs one", async () => {
   put(at("점", "여럿", "a.txt"), "a")
   put(at("점", "여럿", "b.txt"), "b")
-  put(at("점", "하나", "안", "a.txt"), "a")
-  for (const n of ["여럿", "하나"]) execFileSync("C:/Windows/System32/tar.exe", ["-cf", at("점", `${n}.tar`), "."], { cwd: at("점", n) })
+  put(at("점", "하나", "in", "a.txt"), "a")
+  // The tar of Windows knows only the letters of the system's own language.
+  for (const n of ["여럿", "하나"]) fs.writeFileSync(at("점", `${n}.tar`), execFileSync("C:/Windows/System32/tar.exe", ["-cf", "-", "."], { cwd: at("점", n) }))
   assert.equal(await engine.extract({ archive: at("점", "여럿.tar"), dest: at("점-out"), smart: true }), at("점-out", "여럿"))
   assert.equal(await engine.extract({ archive: at("점", "하나.tar"), dest: at("점-out"), smart: true }), at("점-out"))
-  assert.deepEqual(tree(at("점-out")), ["안", "안\\a.txt", "여럿", "여럿\\a.txt", "여럿\\b.txt"])
+  assert.deepEqual(tree(at("점-out")), ["in", "in\\a.txt", "여럿", "여럿\\a.txt", "여럿\\b.txt"])
 })
 
 test("a name made up for a second file never takes the place of a file of the user", async () => {
@@ -554,7 +572,7 @@ test("folders with long paths work like any other", async () => {
   assert.deepEqual(tree(path.join(long, "out")), ["안녕.txt"])
 })
 
-test("where not everything is allowed, an archive is never lost", async () => {
+test("where not everything is allowed, an archive is never lost", { skip: noNtfs }, async () => {
   const extra = put(at("extra.txt"), "extra")
   const whole = await make("src.zip")
   // Everyone is refused one right on the folder itself: making files (WD), or making folders (AD).
@@ -649,7 +667,7 @@ test("a file that arrives under the same name while an archive is made is left a
   assert.deepEqual(tree(dir), ["값 $& $1.zip"])
 })
 
-test("a file that cannot be read is named, and the others are packed", async () => {
+test("a file that cannot be read is named, and the others are packed", { skip: noNtfs }, async () => {
   const dir = at("못 읽음")
   for (const n of ["가.txt", "나.txt", "잠긴 파일.txt"]) put(path.join(dir, "src", n), n)
   const locked = path.join(dir, "src", "잠긴 파일.txt")
