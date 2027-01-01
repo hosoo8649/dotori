@@ -226,7 +226,7 @@ test("Explorer menu: a second command during a long one is done too, and then th
   for (const n of ["하나", "둘"]) await engine.add({ archive: at("차례", `${n}.zip`), files: [put(at(`${n}.bin`), crypto.randomBytes(150e6)), at("메모.txt")], format: "zip", level: 1 })
   const first = start("menu", "--patience=1", "--extract-folder", at("차례", "하나.zip"))
   // The window has taken over by the time the second one comes.
-  while (!fs.readdirSync(at("차례")).some((n) => n.startsWith(".dotori-"))) await new Promise((r) => setTimeout(r, 20))
+  while (!fs.readdirSync(at("차례")).some((n) => n === "하나" || n.startsWith(".dotori-"))) await new Promise((r) => setTimeout(r, 20))
   await Promise.all([first, start("menu", "--extract-folder", at("차례", "둘.zip"))])
   for (const n of ["하나", "둘"]) assert.equal(fs.statSync(at("차례", n, `${n}.bin`)).size, 150e6, n)
 })

@@ -1,6 +1,10 @@
 const { test, before, after } = require("node:test")
 const assert = require("node:assert/strict")
-const { execFileSync } = require("node:child_process")
+const processes = require("node:child_process")
+const { execFileSync, spawn } = processes
+// The last engine that was started, for a test that ends it from outside.
+let lastEngine
+processes.spawn = (...args) => (lastEngine = spawn(...args))
 const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
@@ -487,6 +491,96 @@ test("a damaged file does not cost the others", async () => {
   }
 })
 
+test("an archive is not replaced by a file of its own name that comes out of it", async () => {
+  for (const [n, job] of [["모두", {}], ["고른 것", { items: ["겹.zip"] }], ["대소문자", { upper: true }]]) {
+    const archive = put(at("겹", n, job.upper ? "겹.ZIP" : "겹.zip"), oldZip([["겹.zip", "inner"], ["precious.txt", "precious"]]))
+    const whole = fs.readFileSync(archive)
+    await engine.extract({ archive, items: job.items ?? [], dest: path.dirname(archive), overwrite: "overwrite" })
+    assert.deepEqual(fs.readFileSync(archive), whole)
+    assert.ok(tree(path.dirname(archive)).some((f) => fs.readFileSync(path.join(path.dirname(archive), f), "utf8") === "inner"), n)
+  }
+})
+
+test("a damaged file does not take the place of a good one", async () => {
+  const files = ["a", "b", "c"].map((n) => put(at("멀쩡", "d", `${n}.txt`), `${n.toUpperCase()}-CONTENT`))
+  const archive = at("Wrong password 디스크 공간 쓰기 방지.zip")
+  for (const password of ["", "pw"]) {
+    await engine.add({ archive, files: [path.dirname(files[0])], format: "zip", level: 0, create: true, password })
+    const data = fs.readFileSync(archive)
+    // The second of the three files: its contents are plain, or right before the next header.
+    const i = password ? data.indexOf("PK\x03\x04", data.indexOf("d/b.txt")) - 14 : data.indexOf("B-CONTENT")
+    data[i] ^= 1
+    fs.writeFileSync(archive, data)
+    for (const [n, job, sub] of [["모두", {}, "d"], ["안에서", { items: ["d\\a.txt", "d\\b.txt", "d\\c.txt"], base: "d" }, ""]]) {
+      const dir = (...p) => at(`멀쩡한 쪽 ${password}`, n, sub, ...p)
+      for (const f of ["a.txt", "b.txt"]) put(dir(f), "mine")
+      await assert.rejects(engine.extract({ archive, dest: at(`멀쩡한 쪽 ${password}`, n), overwrite: "overwrite", password, ...job }), code("DAMAGED"))
+      assert.deepEqual(["a.txt", "b.txt", "c.txt"].map((f) => fs.readFileSync(dir(f), "utf8")), ["A-CONTENT", "mine", "C-CONTENT"])
+      assert.ok(!fs.readdirSync(at(`멀쩡한 쪽 ${password}`, n)).some((f) => f.startsWith(".dotori-")))
+      // Files that are skipped are not looked at, so their damage does not matter.
+      await engine.extract({ archive, dest: at(`멀쩡한 쪽 ${password}`, n), overwrite: "skip", password, ...job }).catch((e) => assert.ok(sub === "", e))
+    }
+    fs.rmSync(archive)
+  }
+})
+
+test("when the engine is ended from outside, no file is cut off", async () => {
+  const archive = at("끝남.zip")
+  await engine.add({ archive, files: [put(at("끝남", "big.bin"), require("node:crypto").randomBytes(200e6))], format: "zip", level: 0 })
+  for (const there of [true, false]) {
+    const dir = at(`끝남 ${there}`)
+    if (there) put(path.join(dir, "big.bin"), "mine")
+    const job = engine.extract({ archive, dest: dir, overwrite: "overwrite" }).then(() => null, (e) => e)
+    const begun = () => fs.existsSync(dir) && fs.readdirSync(dir, { recursive: true }).some((f) => (there ? /^\.dotori-.*big\.bin$/ : /^big\.bin$/).test(f))
+    while (!begun()) await new Promise((r) => setTimeout(r, 1))
+    lastEngine.kill()
+    assert.ok(await job, "it was too late to end the engine")
+    if (there) assert.deepEqual(fs.readdirSync(dir).map((f) => fs.readFileSync(path.join(dir, f), "utf8")), ["mine"])
+    else assert.ok(!fs.existsSync(dir))
+  }
+})
+
+test("a file that cannot be put in its place is named, and the others are unpacked", async () => {
+  const archive = put(at("자리.zip"), oldZip([["a.txt", "new"], ["b.txt", "new"], ["c.txt", "new"], ["d/e.txt", "new"]]))
+  // A folder where a file should go, and a file where a folder should go.
+  fs.mkdirSync(at("자리", "b.txt"), { recursive: true })
+  put(at("자리", "d"), "mine")
+  put(at("자리", "c.txt"), "old")
+  await assert.rejects(engine.extract({ archive, dest: at("자리"), overwrite: "overwrite" }), (e) => e.code === "CONFLICT" && /b\.txt.*1개/.test(e.message))
+  assert.deepEqual([read("자리", "a.txt"), read("자리", "c.txt"), read("자리", "d")], ["new", "new", "mine"])
+  // A file that another program has open.
+  for (const n of ["a.txt", "b.txt", "c.txt"]) put(at("쓰는 중", n), "old")
+  const holder = spawn("powershell", ["-NoProfile", "-Command", "$f = [IO.File]::Open($env:HELD, 'Open', 'Read', 'None'); 'held'; Start-Sleep 60"], { env: { ...process.env, HELD: at("쓰는 중", "b.txt") } })
+  try {
+    await new Promise((done) => holder.stdout.once("data", done))
+    await assert.rejects(engine.extract({ archive, dest: at("쓰는 중"), overwrite: "overwrite" }), (e) => e.code === "BUSY" && e.message.includes('"b.txt"'))
+  } finally {
+    holder.kill()
+    await new Promise((done) => holder.once("close", done))
+  }
+  assert.deepEqual(["a.txt", "b.txt", "c.txt"].map((n) => read("쓰는 중", n)), ["new", "old", "new"])
+  assert.equal(read("쓰는 중", "d", "e.txt"), "new")
+  assert.ok(!fs.readdirSync(at("쓰는 중")).some((n) => n.startsWith(".dotori-")))
+})
+
+test("links in an archive still work after unpacking", { skip: noLinks }, async () => {
+  put(at("창", "Users", "me.txt"), "me")
+  fs.symlinkSync(at("창", "Users"), at("창", "Documents and Settings"), "junction")
+  const archive = at("창.wim")
+  execFileSync(engine.locateEngine(), ["a", archive, "-snl", at("창", "*")])
+  fs.mkdirSync(at("창 나옴"))
+  await engine.extract({ archive, dest: at("창 나옴") })
+  assert.deepEqual(fs.readdirSync(at("창 나옴", "Documents and Settings")), ["me.txt"])
+})
+
+test("a folder is not copied or moved into itself through a link", { skip: noLinks }, async () => {
+  put(at("돌기", "a", "X", "sub", "f.txt"), "mine")
+  fs.mkdirSync(at("돌기", "b"))
+  fs.symlinkSync(at("돌기", "a", "X", "sub"), at("돌기", "b", "X"), "junction")
+  for (const move of [false, true]) await assert.rejects(engine.transferFiles({ files: [at("돌기", "a", "X")], dest: at("돌기", "b"), move }), code("CONFLICT"))
+  assert.deepEqual(tree(at("돌기", "a")), ["X", "X\\sub", "X\\sub\\f.txt"])
+})
+
 test("a folder that is a link to another folder takes files like any other", { skip: noLinks }, async () => {
   const archive = await make("link.zip")
   fs.mkdirSync(at("진짜", "새 폴더"), { recursive: true })
@@ -591,8 +685,10 @@ test("where not everything is allowed, an archive is never lost", { skip: noNtfs
   }
   await refuse("WD", async (archive, dir) => {
     const before = fs.readFileSync(archive)
+    // What goes into new folders is unpacked, and the rest is told.
     await assert.rejects(engine.extract({ archive: at("src.zip"), dest: dir }))
-    assert.deepEqual(tree(dir), ["a.zip"])
+    assert.deepEqual(tree(dir).filter((n) => !n.startsWith("새 폴더")), ["a.zip"])
+    fs.rmSync(path.join(dir, "새 폴더"), { recursive: true })
     for (const job of [
       () => engine.remove({ archive, items: ["root.txt"] }),
       () => engine.rename({ archive, item: "root.txt", name: "다른 이름.txt" }),

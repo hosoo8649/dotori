@@ -1,5 +1,5 @@
 // Talks to the installed 7-Zip command line (7z.exe). No Electron imports, so it can be tested with plain Node.
-const { spawn } = require("node:child_process")
+const { execFile, spawn } = require("node:child_process")
 const crypto = require("node:crypto")
 const fs = require("node:fs")
 const fsp = require("node:fs/promises")
@@ -47,24 +47,55 @@ const PLAINLY = { ENOSPC: ["NO_SPACE", NO_SPACE], EFBIG: ["FILE_TOO_BIG", TOO_BI
 const plainly = (e) => (Object.hasOwn(PLAINLY, e?.code) && !(e instanceof EngineError) ? new EngineError(...PLAINLY[e.code]) : e)
 const clear = (job) => (...args) => job(...args).catch((e) => { throw plainly(e) })
 
-function classifyFailure(text, code) {
-  if (/Wrong password/i.test(text)) return new EngineError("WRONG_PASSWORD", "암호가 맞지 않습니다.")
+// What the engine says went wrong. Names are left out, because a file can be called "Wrong password.txt". Those of the
+// files that had an error come back in files, and whole tells whether the error was about the archive and not one file.
+const isPath = (t) => /^([A-Za-z]:\\|\\\\)/.test(t)
+function reasons(text) {
+  const said = []
+  const files = []
+  let whole = false
+  let block = null
+  for (const line of text.split(/\r?\n|[\r\b]+/)) {
+    const [, head, rest] = line.match(/(?:^|\s)((?:System |Open )?(?:ERROR|WARNING)S?(?: for files)?): ?(.*)$/) ?? []
+    let parts = (head ? rest : block ? line : "").trim().split(" : ")
+    if (head && (!rest.trim() || (parts.length === 1 && isPath(parts[0])))) {
+      block = head
+      whole ||= head === "ERRORS"
+      continue
+    }
+    if (!head && /^(Enter password|Break signaled)/.test(line)) said.push(line)
+    if (!head && !line.trim()) block = null
+    if (!parts[0]) continue
+    if (parts.length > 1) {
+      if (isPath(parts[0]) || (!head && block.endsWith("files"))) parts = parts.slice(1)
+      else files.push(parts.pop())
+    }
+    said.push(parts.join(" : "))
+  }
+  return { said, files, whole }
+}
+
+function classifyFailure(output, code) {
+  const { said, files, whole } = reasons(output)
+  const text = said.length ? said.join("\n") : output
+  // The engine has been through the whole archive when it counts the errors. Otherwise its last file may be cut off.
+  const finished = (code === 1 || code === 2) && /^(Archives with (Errors|Warnings): \d|Everything is Ok)/m.test(output)
+  const e = ((c, message) => new EngineError(c, message))(...kindOf(text, said, code))
+  return Object.assign(e, { finished: finished && !["NO_SPACE", "FILE_TOO_BIG", "GONE"].includes(e.code), broken: whole ? [] : files })
+}
+function kindOf(text, said, code) {
+  if (/Wrong password/i.test(text)) return ["WRONG_PASSWORD", "암호가 맞지 않습니다."]
   // With -so the question itself is not printed, only that nobody answered it.
-  if (/Enter password|Break signaled/i.test(text)) return new EngineError("PASSWORD_REQUIRED", "암호가 필요합니다.")
-  if (/Is not archive|Cannot open the file as/i.test(text))
-    return new EngineError("NOT_ARCHIVE", "압축 파일이 아니거나 파일이 손상되었습니다.")
-  if (/file size exceeds the limit|파일 크기가 허용되는 한도/i.test(text)) return new EngineError("FILE_TOO_BIG", TOO_BIG)
-  if (/not enough space|disk is full|디스크 공간|디스크가 가득/i.test(text)) return new EngineError("NO_SPACE", NO_SPACE)
-  if (/write protected|쓰기 방지/i.test(text)) return new EngineError("ACCESS", LOCKED)
-  if (GONE.test(text)) return new EngineError("GONE", GONE_NOW)
-  if (/Access is denied|액세스가 거부/i.test(text))
-    return new EngineError("ACCESS", "이 위치에 접근할 권한이 없습니다.")
-  if (/CRC Failed|Data Error|Headers Error|Unexpected end/i.test(text))
-    return new EngineError("DAMAGED", "압축 파일의 일부가 손상되었습니다.")
-  if (/Not implemented|Unsupported/i.test(text))
-    return new EngineError("UNSUPPORTED", "7-Zip이 지원하지 않는 형식입니다.")
-  const detail = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^(ERROR|WARNING|System ERROR)/i.test(l))[0]
-  return new EngineError("FAILED", detail || `7-Zip 작업에 실패했습니다. (코드 ${code})`)
+  if (/Enter password|Break signaled/i.test(text)) return ["PASSWORD_REQUIRED", "암호가 필요합니다."]
+  if (/Is not archive|Cannot open the file as/i.test(text)) return ["NOT_ARCHIVE", "압축 파일이 아니거나 파일이 손상되었습니다."]
+  if (/file size exceeds the limit|파일 크기가 허용되는 한도/i.test(text)) return ["FILE_TOO_BIG", TOO_BIG]
+  if (/not enough space|disk is full|디스크 공간|디스크가 가득/i.test(text)) return ["NO_SPACE", NO_SPACE]
+  if (/write protected|쓰기 방지/i.test(text)) return ["ACCESS", LOCKED]
+  if (GONE.test(text)) return ["GONE", GONE_NOW]
+  if (/Access is denied|액세스가 거부/i.test(text)) return ["ACCESS", "이 위치에 접근할 권한이 없습니다."]
+  if (/CRC Failed|Data Error|Headers Error|Unexpected end/i.test(text)) return ["DAMAGED", "압축 파일의 일부가 손상되었습니다."]
+  if (/Not implemented|Unsupported/i.test(text)) return ["UNSUPPORTED", "7-Zip이 지원하지 않는 형식입니다."]
+  return ["FAILED", `7-Zip 작업에 실패했습니다. (${said[0] || `코드 ${code}`})`]
 }
 
 // Windows takes names that differ only in upper and lower case for the same one, archives do not. With this the engine
@@ -145,6 +176,7 @@ function parseListing(text, archivePath) {
   const header = parseBlock(lines.slice(headerStart + 1, split < 0 ? undefined : split))
   const entries = []
   let entry = null
+  let links = false
   // One pass with no temporary objects, because an archive can hold hundreds of thousands of files.
   for (let i = split < 0 ? lines.length : split + 1; i < lines.length; i++) {
     const line = lines[i]
@@ -179,6 +211,11 @@ function parseListing(text, archivePath) {
       case "Attributes":
         entry.attributes ??= value
         entry.folder ||= value[0] === "D"
+        links ||= /^[A-Z_.]*L|(^| )l[rwxst-]{9}/i.test(value) && !/^[a-z]/.test(value)
+        break
+      case "Symbolic Link":
+      case "Hard Link":
+        links = true
         break
       case "Encrypted":
         entry.encrypted ||= value === "+"
@@ -206,6 +243,7 @@ function parseListing(text, archivePath) {
     writable: WRITABLE_TYPES.has(type) && !header.Volumes,
     encrypted: entries.some((e) => e.encrypted),
     parts: type === "split" || Boolean(header.Volumes) || header.Multivolume === "+",
+    links,
     entries,
   }
 }
@@ -304,6 +342,15 @@ function firstPart(file) {
   return Number(number) > 1 && fs.existsSync(first) ? first : file
 }
 
+// Whether file is one of these, also when it is reached by another way.
+async function isSameFile(file, others) {
+  const near = others.filter((o) => path.basename(o).toLowerCase() === path.basename(file).toLowerCase())
+  if (!near.length) return false
+  if (near.some((o) => o.toLowerCase() === path.resolve(file).toLowerCase())) return true
+  const id = async (f) => fsp.stat(f, { bigint: true }).then(({ dev, ino }) => `${dev} ${ino}`, () => f)
+  return (await Promise.all(near.map(id))).includes(await id(file))
+}
+
 const isInside = (parent, child) => {
   const rel = path.relative(parent, child)
   return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
@@ -314,7 +361,7 @@ const FOUR_GB = 2 ** 32
 // trying, which takes no time, because nothing is written.
 async function orTooBig(problem, dir, size = Infinity) {
   const e = plainly(problem)
-  if (e.code !== "NO_SPACE" || size < FOUR_GB) return e
+  if (e.code !== "NO_SPACE" || e.elsewhere || size < FOUR_GB) return e
   const probe = path.join(dir, `.dotori-${crypto.randomBytes(6).toString("hex")}`)
   try {
     const { bavail, bsize } = await fsp.statfs(dir)
@@ -343,13 +390,19 @@ async function makeStage(dir) {
 }
 // Whether a stage can be used in this folder. In some of them nothing may be listed, renamed or removed.
 async function takesStage(dir) {
+  const made = []
   try {
     const stage = await makeStage(dir)
+    made.push(stage)
+    await fsp.writeFile(path.join(stage, "0"), "")
     await fsp.readdir(stage)
-    await fsp.rename(stage, `${stage}-`)
-    await fsp.rmdir(`${stage}-`)
+    await fsp.rename(path.join(stage, "0"), `${stage}-`)
+    made.push(`${stage}-`)
+    await fsp.unlink(`${stage}-`)
+    await fsp.rmdir(stage)
     return true
   } catch {
+    for (const left of made) await fsp.rm(left, { recursive: true, force: true }).catch(() => {})
     return false
   }
 }
@@ -363,8 +416,8 @@ async function withStage(dir, fn) {
 }
 
 // Tries again for a moment, because a virus scanner may still be looking at a new file.
-async function patiently(fn) {
-  for (let left = 10; ; left--) {
+async function patiently(fn, tries = 10) {
+  for (let left = tries; ; left--) {
     try {
       return await fn()
     } catch (e) {
@@ -422,48 +475,74 @@ async function freeName(target) {
 // Macs store 한 as ㅎ+ㅏ+ㄴ, which Windows shows as split-up letters.
 const joined = (name) => name.normalize("NFC")
 
+// A copy never costs the file that was there. Windows would empty that one first and then find that the disk is full.
+async function copyTo(src, dst, replace) {
+  if (!replace) return fsp.copyFile(src, dst, fs.constants.COPYFILE_EXCL)
+  const draft = path.join(path.dirname(dst), `.dotori-${crypto.randomBytes(6).toString("hex")}`)
+  try {
+    await fsp.copyFile(src, draft)
+    await patiently(() => fsp.rename(draft, dst))
+  } catch (e) {
+    await fsp.rm(draft, { force: true }).catch(() => {})
+    throw e
+  }
+}
+
 // Copies or moves src to dst, merging folders and applying the overwrite rule to files.
 // The rule is about files that both sides have. It is not meant for what this job has put there itself (written), nor for
 // files whose name was only made up on the way (madeUp). Those get a free name, so none of them is lost or takes the place
-// of something else.
-// whole: a folder that is not there yet may be moved in one go, without looking at what is in it.
-// spare: src is thrown away afterwards in any case, so what cannot be moved may be copied.
+// of something else. In place of a file that is there, one that must not be replaced (own) or a damaged one (broken) gets a
+// free name too.
+// stage: src was only unpacked to be moved here. A new folder is moved in one go (whole), and what cannot be put in its
+// place does not keep the others from it, but is noted in problems.
 async function transferInto(src, dst, rule) {
-  const { overwrite, move, signal, join = false, written = new Set(), madeUp = () => false, whole = false, spare = false } = rule
+  const { overwrite, move, signal, join = false, written = new Set(), madeUp = () => false, stage } = rule
   if (signal?.aborted) throw new EngineError("CANCELLED", "작업을 취소했습니다.")
   const srcStat = await fsp.lstat(src)
   // A link to a folder that the user has there counts as that folder. One that came out of the archive does not.
-  const dstStat = await (written.has(dst.toLowerCase()) ? fsp.lstat(dst) : fsp.stat(dst).catch(() => fsp.lstat(dst))).catch(() => null)
+  const dstStat = await (!stage || written.has(dst.toLowerCase()) ? fsp.lstat(dst) : fsp.stat(dst).catch(() => fsp.lstat(dst))).catch(() => null)
   if (srcStat.isDirectory()) {
     if (dstStat && !dstStat.isDirectory()) throw new EngineError("CONFLICT", `같은 이름의 파일이 있습니다: ${path.basename(dst)}`)
-    if (whole && !dstStat && (await fsp.rename(src, dst).then(() => true, () => false))) return
+    if (stage?.whole && !dstStat && (await fsp.rename(src, dst).then(() => true, () => false))) return
     await fsp.mkdir(dst, { recursive: true })
-    for (const name of await fsp.readdir(src)) await transferInto(path.join(src, name), path.join(dst, join ? joined(name) : name), { ...rule, written })
+    for (const name of await fsp.readdir(src)) {
+      const to = path.join(dst, join ? joined(name) : name)
+      await transferInto(path.join(src, name), to, { ...rule, written }).catch((e) => {
+        if (!stage || ["CANCELLED", "ENOSPC", "NO_SPACE", "FILE_TOO_BIG"].includes(e.code)) throw e
+        stage.problems.push({ name: path.basename(to), e })
+      })
+    }
     // Skipped files stay in the source, so only an empty folder is removed.
     if (move) await fsp.rmdir(src).catch(() => {})
     return
   }
+  let replace = false
   if (dstStat) {
-    const own = written.has(dst.toLowerCase()) || madeUp(src)
-    if (overwrite === "skip" && !own) return
-    if (overwrite === "rename" || own) dst = await freeName(dst)
+    const mine = written.has(dst.toLowerCase()) || madeUp(src)
+    if (overwrite === "skip" && !mine) return
+    if (overwrite === "rename" || mine || stage?.broken(src) || (await stage?.own(dst))) dst = await freeName(dst)
     else if (dstStat.isDirectory()) throw new EngineError("CONFLICT", `같은 이름의 폴더가 있습니다: ${path.basename(dst)}`)
-    // Windows does not replace a file that is marked as read-only.
-    else if (!(dstStat.mode & 0o200)) await fsp.chmod(dst, 0o666)
+    else {
+      replace = true
+      // Windows does not replace a file that is marked as read-only.
+      if (!(dstStat.mode & 0o200)) await fsp.chmod(dst, 0o666)
+    }
   }
   written.add(dst.toLowerCase())
   if (move) {
     try {
-      return await patiently(() => fsp.rename(src, dst))
+      // When several could not be moved, the reason is hardly a virus scanner that is about to let go.
+      return await patiently(() => fsp.rename(src, dst), stage?.problems.length > 2 ? 0 : 10)
     } catch (e) {
-      if (e.code !== "EXDEV" && !spare) throw e
+      // What another program still reads can be copied.
+      if (e.code !== "EXDEV" && (!stage || replace)) throw e
     }
   }
-  await fsp.copyFile(src, dst).catch(async (e) => {
+  await copyTo(src, dst, replace).catch(async (e) => {
     throw await orTooBig(e, path.dirname(dst), srcStat.size)
   })
   if (move) await fsp.rm(src).catch((e) => {
-    if (!spare) throw e
+    if (!stage) throw e
   })
 }
 
@@ -526,8 +605,13 @@ async function checkPassword({ entries, solid }, archive, password, ctx) {
   if (locked) await withListFile([locked.path], (list) => run(["t", archive, "-y", "-spd", EXACT, ...nameArgs(archive), list], { password, signal: ctx.signal }))
 }
 
-// With these the engine has not got through the whole archive, and the last file it wrote may be cut off.
-const UNFINISHED = new Set(["CANCELLED", "NO_SPACE", "FILE_TOO_BIG", "GONE", "WRONG_PASSWORD", "PASSWORD_REQUIRED"])
+// Said at the end about files that could not be put in their place.
+function notPlaced(problems) {
+  const [{ name, e }] = problems
+  const more = problems.length > 1 ? ` 외 ${problems.length - 1}개` : ""
+  if (e.code === "CONFLICT") return new EngineError("CONFLICT", `${e.message}${more}. 나머지는 모두 풀었습니다.`)
+  return new EngineError("BUSY", `"${name}"${more} 파일을 바꾸지 못했습니다. 다른 프로그램에서 쓰고 있는지 확인해 주세요. 나머지는 모두 풀었습니다.`)
+}
 
 // items are paths inside the archive; base is the folder being viewed, which is stripped from the result.
 // own always makes a folder named after the archive. Returns the folder the files ended up in.
@@ -537,12 +621,13 @@ async function extract({ archive, items = [], base = "", dest, overwrite = "rena
   const { entries } = info
   if (!info.alzip) await checkPassword(info, archive, password, ctx)
   if (!items.length && (own || (smart && needsFolder(entries)))) dest = await ownFolder(archive, dest, overwrite)
-  // A new folder gets its name when everything is in it.
-  const fresh = !fs.existsSync(dest)
-  const near = fresh ? path.dirname(path.resolve(dest)) : dest
-  await fsp.mkdir(near, { recursive: true })
+  // The first folder that had to be made. Undefined when dest is there already.
+  const fresh = await fsp.mkdir(dest, { recursive: true })
   const unpack = (target, flag, ...lists) =>
-    run(["x", archive, `-o${target}`, "-y", flag, "-spd", EXACT, ...nameArgs(archive), ...(keepOrigin ? ["-snz"] : []), ...lists], { password, ...ctx })
+    run(["x", archive, `-o${target}`, "-y", flag, "-spd", EXACT, ...nameArgs(archive), ...(keepOrigin ? ["-snz"] : []), ...lists], { password, ...ctx }).catch((e) => {
+      // The password was right for another file, so asking for it again would not help.
+      throw e.code === "WRONG_PASSWORD" && e.finished ? Object.assign(new EngineError("DAMAGED", "일부 파일이 손상되었거나 암호가 다릅니다. 나머지는 풀었습니다."), { finished: true, broken: e.broken }) : e
+    })
   const origin = info.alzip && keepOrigin ? await originOf(archive) : null
   const unpackAlzip = (target) => alzipJob("extract", { file: archive, type: info.type, items, dest: target, password, origin }, ctx)
   const unpackItems = (target, flag, ...lists) => (items.length ? withListFile(items, (list) => unpack(target, flag, list, ...lists)) : unpack(target, flag, ...lists))
@@ -551,52 +636,71 @@ async function extract({ archive, items = [], base = "", dest, overwrite = "rena
   const tar = info.type === "tar"
   const { again, rounds, madeUp } = info.alzip || (overwrite === "rename" && !tar) ? { again: new Set(), rounds: [] } : findDoubles(entries)
   const plain = !base && !join && !info.alzip && !again.size && !rounds.length
-  // Files are unpacked next to where they go and moved there at the end, so that a full disk or a stop never leaves a file
-  // that is cut off, nor costs the file it was to replace.
-  if (plain && !(await takesStage(near))) {
-    await fsp.mkdir(dest, { recursive: true })
-    await unpackItems(dest, OVERWRITE_FLAGS[overwrite])
-  } else {
-    // Large files that are skipped in the end need not be unpacked first.
-    const there = plain && overwrite === "skip" && !fresh ? entries.filter((e) => !e.folder && e.size > 1e6 && fs.existsSync(path.join(dest, ...steps(e.path)))).map((e) => e.path) : []
-    const unpackMissing = (target, flag) => (there.length ? withListFile(there, (list) => unpackItems(target, flag, `-x${list}`)) : unpackItems(target, flag))
-    await withStage(near, async (stage) => {
-      // A damaged file does not keep the others from being unpacked. It is told when they are in their place.
-      let damage = null
-      const orGoOn = (job) =>
-        job.catch((e) => {
-          if (!(e.exit <= 2) || UNFINISHED.has(e.code)) throw e
-          damage ??= e
-        })
-      const folders = [path.join(stage, "0")]
-      await fsp.mkdir(folders[0])
-      // A TAR is updated by adding the newer file at its end, so the last one of the same name counts. Elsewhere all of them
-      // are kept, under names that the engine makes up.
-      const flag = tar ? OVERWRITE_FLAGS.overwrite : OVERWRITE_FLAGS.rename
-      if (info.alzip) await unpackAlzip(folders[0])
-      else if (!rounds.length) await orGoOn(unpackMissing(folders[0], flag))
-      else {
-        await orGoOn(withListFile(rounds.flat(), (list) => unpackItems(folders[0], flag, `-x${list}`)))
-        const wanted = (p) => (!base || p.startsWith(`${base}\\`)) && (!items.length || items.some((i) => p === i || p.startsWith(`${i}\\`)))
-        for (const names of rounds.map((r) => r.filter(wanted))) {
-          if (!names.length) continue
-          const folder = path.join(stage, String(folders.length))
-          await fsp.mkdir(folder)
-          await orGoOn(withListFile(names, (list) => unpack(folder, flag, list)))
-          folders.push(folder)
-        }
+  const staged = async (stage) => {
+    // A damaged file does not keep the others from being unpacked. It is told when they are in their place.
+    let damage = null
+    const broken = []
+    const orGoOn = (job) =>
+      job.catch((e) => {
+        if (!e.finished) throw e
+        damage ??= e
+        broken.push(e.broken)
+      })
+    const folders = [path.join(stage, "0")]
+    await fsp.mkdir(folders[0])
+    // A TAR is updated by adding the newer file at its end, so the last one of the same name counts. Elsewhere all of them
+    // are kept, under names that the engine makes up.
+    const flag = tar ? OVERWRITE_FLAGS.overwrite : OVERWRITE_FLAGS.rename
+    // Files that are skipped in the end need not be unpacked first. A very long list would take longer than that.
+    const there = plain && overwrite === "skip" ? entries.filter((e) => !e.folder && fs.existsSync(path.join(dest, ...steps(e.path)))) : []
+    const skipped = (there.length < 20000 ? there : there.filter((e) => e.size > 1e6)).map((e) => e.path)
+    if (info.alzip) await unpackAlzip(folders[0])
+    else if (skipped.length) await orGoOn(withListFile(skipped, (list) => unpackItems(folders[0], flag, `-x${list}`)))
+    else if (!rounds.length) await orGoOn(unpackItems(folders[0], flag))
+    else {
+      await orGoOn(withListFile(rounds.flat(), (list) => unpackItems(folders[0], flag, `-x${list}`)))
+      const wanted = (p) => (!base || p.startsWith(`${base}\\`)) && (!items.length || items.some((i) => p === i || p.startsWith(`${i}\\`)))
+      for (const names of rounds.map((r) => r.filter(wanted))) {
+        if (!names.length) continue
+        const folder = path.join(stage, String(folders.length))
+        await fsp.mkdir(folder)
+        await orGoOn(withListFile(names, (list) => unpack(folder, flag, list)))
+        folders.push(folder)
       }
-      const written = new Set()
-      for (const folder of folders) {
-        const root = await followDown(folder, base)
-        const whole = !join && folders.length === 1
-        const rule = { overwrite, move: true, signal: ctx.signal, join, written, whole, spare: true, madeUp: (file) => !tar && !info.alzip && madeUp?.(path.relative(folder, file)) }
-        await transferInto(root, dest, rule)
+    }
+    const inPath = (folder) => (file) => path.relative(folder, file)
+    // Without names, any of the files may be a damaged one.
+    const hurt = damage && broken.every((names) => names.length) ? new Set(broken.flat().map(diskKey)) : null
+    const sources = (await partsOf(archive)).map((file) => path.resolve(file))
+    const problems = []
+    const written = new Set()
+    for (const folder of folders) {
+      const inside = inPath(folder)
+      const rule = {
+        overwrite, move: true, signal: ctx.signal, join, written,
+        madeUp: (file) => !tar && !info.alzip && madeUp?.(inside(file)),
+        stage: {
+          problems,
+          whole: !join && folders.length === 1,
+          broken: (file) => Boolean(damage) && (!hurt || hurt.has(diskKey(inside(file)))),
+          // The archive must not be replaced by a file that came out of it.
+          own: (file) => isSameFile(file, sources),
+        },
       }
-      if (damage) throw damage
-    }).catch(async (e) => {
-      throw await orTooBig(e, near, entries.reduce((most, { size }) => Math.max(most, size), 0))
-    })
+      await transferInto(await followDown(folder, base), dest, rule)
+    }
+    if (problems.length) throw Object.assign(notPlaced(problems), { finished: true })
+    if (damage) throw damage
+  }
+  try {
+    // In a folder that was just made nothing can be replaced, and it can be thrown away as a whole, so the files go right
+    // there. Elsewhere they are unpacked next to it and moved at the end, so that a full disk or a stop never leaves a file
+    // that is cut off, nor costs the file it was to replace. Links would then lead to the wrong place.
+    if (plain && (fresh || info.links || !(await takesStage(dest)))) await unpackItems(dest, OVERWRITE_FLAGS[overwrite])
+    else await withStage(dest, staged)
+  } catch (e) {
+    if (fresh && !e.finished) await fsp.rm(fresh, PATIENT).catch(() => {})
+    throw await orTooBig(e, fresh ? path.dirname(path.resolve(fresh)) : dest, entries.reduce((most, { size }) => Math.max(most, size), 0))
   }
   return dest
 }
@@ -731,7 +835,9 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
     else
       await withStage(os.tmpdir(), async (stage) => {
         const tar = path.join(stage, `${archiveStem(archive)}.tar`)
-        await pack(tar, "tar", files)
+        await pack(tar, "tar", files).catch((e) => {
+          throw Object.assign(e, { elsewhere: true })
+        })
         await pack(target, format, [tar])
       })
     // Someone else may have taken the name in the meantime.
@@ -891,12 +997,21 @@ async function transferFiles({ files, dest, overwrite = "rename", move = false }
 
 const localIso = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19)
 
+const knownDrives = () =>
+  new Promise((done) => execFile("fsutil", ["fsinfo", "drives"], { windowsHide: true, timeout: 3000 }, (e, out) => done(String(out ?? "").match(/\b[A-Z]:\\/g) ?? [])))
+
 async function listDir(dir) {
   if (!dir) {
     const letters = [..."CDEFGHIJKLMNOPQRSTUVWXYZ"].map((l) => `${l}:\\`)
-    // A network drive that is out of reach takes half a minute to say so.
-    const soon = (job) => Promise.race([job, new Promise((done) => setTimeout(done, 1500, null).unref())])
-    const found = await Promise.all(letters.map((d) => soon(fsp.access(d).then(() => d, () => null))))
+    // A network drive out of reach takes half a minute to answer, a disk that was asleep some seconds, and the other letters
+    // may have to wait for them. Then Windows is asked which letters it has given out, without touching the drives.
+    const late = Symbol("late")
+    const soon = (d) => Promise.race([fsp.access(d).then(() => d, () => null), new Promise((done) => setTimeout(done, 1500, late).unref())])
+    let found = await Promise.all(letters.map(soon))
+    if (found.includes(late)) {
+      const given = await knownDrives()
+      found = found.map((d, i) => (d === late ? given.includes(letters[i]) && letters[i] : d))
+    }
     return found.filter(Boolean).map((d) => ({ path: d, name: d.slice(0, 2), folder: true, size: null, modified: null, created: null, hidden: false }))
   }
   const names = await fsp.readdir(dir, { withFileTypes: true }).catch((e) => {
