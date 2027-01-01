@@ -238,12 +238,11 @@ test("uses the graphics card only after a very large window", async () => {
   for (const [pixels, card] of [[2e6, false], [8e6, true]]) {
     fs.mkdirSync(own(`card-${card}`))
     fs.writeFileSync(own(`card-${card}`, "window.json"), JSON.stringify({ x: 60, y: 50, width: 900, height: 600, maximized: false, pixels }))
-    const second = await _electron.launch({ args: [path.join(__dirname, ".."), `--user-data-dir=${own(`card-${card}`)}`, "--inactive", at("원본")] })
+    const second = await _electron.launch({ args: [path.join(__dirname, ".."), `--user-data-dir=${own(`card-${card}`)}`, "--inactive", at("고객사례 pdf.zip")] })
     try {
       const first = await second.firstWindow()
-      await first.locator("tr[data-row]").first().waitFor({ timeout: 15000 }).catch(async (e) => {
-        throw new Error(`card ${card}: ${await first.evaluate(() => `${document.visibilityState} ${document.body.innerText.slice(0, 300)}`)} ${JSON.stringify(await second.evaluate(({ app: a }) => a.getGPUFeatureStatus()))}`, { cause: e })
-      })
+      await first.locator("tr[data-row]").first().waitFor({ timeout: 8000 })
+      await first.screenshot({ timeout: 8000 })
       assert.equal(await second.evaluate(({ app: a }) => a.isHardwareAccelerationEnabled()), card)
     } finally {
       await second.close()

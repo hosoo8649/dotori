@@ -21,7 +21,7 @@ const can = (job) => {
   }
 }
 const noNtfs = !can((dir) => fs.writeFileSync(path.join(dir, "a:b"), "")) && "not an NTFS drive"
-const noLinks = !can((dir) => fs.symlinkSync(dir, path.join(dir, "link"), "junction")) && "no links to folders here"
+const noLinks = !can((dir) => (fs.symlinkSync(dir, path.join(dir, "link"), "junction"), fs.readdirSync(path.join(dir, "link")))) && "no links to folders here"
 
 let root
 const at = (...p) => path.join(root, ...p)
