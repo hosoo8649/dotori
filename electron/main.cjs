@@ -341,6 +341,13 @@ async function transfer({ archive, items, base, files, dest, overwrite, move, ke
   if (move) await engine.remove({ archive, items, password }, ctx)
 }
 
+async function throwAway(file) {
+  await shell.trashItem(file).catch(async (e) => {
+    console.error("trash", e)
+    throw new engine.EngineError("NO_BIN", `"${path.basename(file)}"을(를) 지우지 않았습니다. 이 위치에는 휴지통이 없거나 다른 프로그램이 쓰고 있습니다. 탐색기에서 지워 주세요.`)
+  })
+}
+
 // Files being dragged out have to exist first, so they are extracted to a temporary folder.
 let ready = { key: "", files: [] }
 async function dragPrepare({ archive, items, base, keepOrigin, password }, ctx) {
@@ -422,7 +429,7 @@ const handlers = {
   pickFolder: async ({ dir }) => (await dialog.showOpenDialog(win, { defaultPath: dir, properties: ["openDirectory", "createDirectory"] })).filePaths[0] ?? null,
   pickFiles: async ({ folders }) => (await dialog.showOpenDialog(win, { properties: [folders ? "openDirectory" : "openFile", "multiSelections"] })).filePaths,
   trash: async ({ files }) => {
-    for (const file of files) await shell.trashItem(file)
+    for (const file of files) await throwAway(file)
   },
   rename: (p) => engine.rename(p),
   makeFolder: (p) => engine.makeFolder(p),
@@ -440,7 +447,7 @@ const handlers = {
   repair: (p, ctx) => engine.repair(p, ctx),
   // Only after everything in it was unpacked. All parts go together, and they can be taken back out of the bin.
   trashArchive: async ({ file }) => {
-    for (const part of await engine.partsOf(file)) await shell.trashItem(part)
+    for (const part of await engine.partsOf(file)) await throwAway(part)
   },
   passwords: () => passwords.names(),
   revealPassword: ({ id }) => passwords.reveal(id),
@@ -473,7 +480,8 @@ ipcMain.handle("call", async (event, name, payload = {}, jobId) => {
     const data = await handlers[name](payload, { signal: controller.signal, onProgress })
     // As text, because handing over a large object is copied field by field and takes several times longer.
     return { ok: true, json: JSON.stringify(data) }
-  } catch (e) {
+  } catch (problem) {
+    const e = engine.plainly(problem)
     if (!(e instanceof engine.EngineError)) console.error(name, e)
     const denied = e.code === "EPERM" || e.code === "EACCES"
     const message = e instanceof engine.EngineError ? e.message : denied ? "이 위치에 접근할 권한이 없습니다." : "작업을 끝내지 못했습니다."

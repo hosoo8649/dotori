@@ -12,7 +12,6 @@ const skip = !NET
 let app, page, root, profile
 const at = (...p) => path.join(root, ...p)
 const row = (name) => page.locator("tr[data-row]").filter({ hasText: name })
-const toast = (text) => page.locator("[data-sonner-toast]").filter({ hasText: text }).first().waitFor()
 const goTo = async (target) => {
   await page.getByTitle(/^([A-Z]:\\|\\\\|내 PC)/).first().click({ position: { x: 5, y: 5 } })
   await page.getByLabel("경로", { exact: true }).fill(target)
@@ -56,6 +55,6 @@ test("there is no recycle bin: nothing is deleted without saying so", { skip }, 
   await row("지울 것.txt").click()
   await page.keyboard.press("Delete")
   await page.getByRole("alertdialog").getByRole("button", { name: "휴지통으로 이동" }).click()
-  await toast("휴지통이 없")
-  assert.ok(fs.existsSync(at("지울 것.txt")))
+  const said = await page.locator("[data-sonner-toast]").first().innerText()
+  assert.deepEqual([said.includes("휴지통이 없"), fs.existsSync(at("지울 것.txt"))], [true, true], said)
 })

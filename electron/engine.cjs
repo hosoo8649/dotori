@@ -36,14 +36,27 @@ function locateEngine() {
   return candidates.find((file) => file && fs.lstatSync(file, { throwIfNoEntry: false })) ?? null
 }
 
+const NO_SPACE = "디스크 공간이 부족합니다. 공간을 비우거나 다른 드라이브에서 다시 해 주세요."
+const TOO_BIG = "이 드라이브에는 4GB가 넘는 파일을 저장할 수 없습니다. 다른 드라이브를 고르거나, 압축할 때 여러 개로 나눠 주세요."
+const LOCKED = "쓰기 금지된 드라이브입니다. 다른 곳에서 다시 해 주세요."
+const GONE_NOW = "드라이브나 네트워크 폴더와 연결이 끊겼습니다. 다시 연결한 뒤 해 주세요."
+const GONE = /device is not (ready|connected)|No media in drive|I\/O device error|network (path was not found|name (cannot be found|is no longer available)|location cannot be reached|resource or device is no longer)|unexpected network error|장치가 (준비|연결)되지 않|드라이브에 미디어가|I\/O 장치 오류|네트워크 (경로|이름|위치)를 찾|네트워크 (이름|리소스나 장치)을? 더 이상|예기치 않은 네트워크/i
+
+// What Windows refuses outside the engine, for example while files are copied, said the same way.
+const PLAINLY = { ENOSPC: ["NO_SPACE", NO_SPACE], EFBIG: ["FILE_TOO_BIG", TOO_BIG], EROFS: ["ACCESS", LOCKED], EIO: ["GONE", GONE_NOW], ENXIO: ["GONE", GONE_NOW], ENETUNREACH: ["GONE", GONE_NOW] }
+const plainly = (e) => (Object.hasOwn(PLAINLY, e?.code) && !(e instanceof EngineError) ? new EngineError(...PLAINLY[e.code]) : e)
+const clear = (job) => (...args) => job(...args).catch((e) => { throw plainly(e) })
+
 function classifyFailure(text, code) {
   if (/Wrong password/i.test(text)) return new EngineError("WRONG_PASSWORD", "암호가 맞지 않습니다.")
   // With -so the question itself is not printed, only that nobody answered it.
   if (/Enter password|Break signaled/i.test(text)) return new EngineError("PASSWORD_REQUIRED", "암호가 필요합니다.")
   if (/Is not archive|Cannot open the file as/i.test(text))
     return new EngineError("NOT_ARCHIVE", "압축 파일이 아니거나 파일이 손상되었습니다.")
-  if (/not enough space|disk is full|디스크 공간/i.test(text))
-    return new EngineError("NO_SPACE", "디스크 공간이 부족합니다.")
+  if (/file size exceeds the limit|파일 크기가 허용되는 한도/i.test(text)) return new EngineError("FILE_TOO_BIG", TOO_BIG)
+  if (/not enough space|disk is full|디스크 공간|디스크가 가득/i.test(text)) return new EngineError("NO_SPACE", NO_SPACE)
+  if (/write protected|쓰기 방지/i.test(text)) return new EngineError("ACCESS", LOCKED)
+  if (GONE.test(text)) return new EngineError("GONE", GONE_NOW)
   if (/Access is denied|액세스가 거부/i.test(text))
     return new EngineError("ACCESS", "이 위치에 접근할 권한이 없습니다.")
   if (/CRC Failed|Data Error|Headers Error|Unexpected end/i.test(text))
@@ -209,7 +222,7 @@ const nameArgs = (archive) => (codepages.has(archive) ? [`-mcp=${codepages.get(a
 
 const alzipJob = (command, job, ctx) =>
   alzip.run(command, job, ctx).catch((e) => {
-    throw new EngineError(e.code, e.message)
+    throw new EngineError(e.code, e.code === "NO_SPACE" ? NO_SPACE : e.message)
   })
 
 let lastListing = null
@@ -296,16 +309,52 @@ const isInside = (parent, child) => {
   return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
 }
 
+const FOUR_GB = 2 ** 32
+// A FAT32 drive takes no file of 4 GB, but the engine and Windows call it full then. Whether it is that is found out by
+// trying, which takes no time, because nothing is written.
+async function orTooBig(problem, dir, size = Infinity) {
+  const e = plainly(problem)
+  if (e.code !== "NO_SPACE" || size < FOUR_GB) return e
+  const probe = path.join(dir, `.dotori-${crypto.randomBytes(6).toString("hex")}`)
+  try {
+    const { bavail, bsize } = await fsp.statfs(dir)
+    if (bavail * bsize < FOUR_GB + 1e6) return e
+    const file = await fsp.open(probe, "wx")
+    const fits = await file.truncate(FOUR_GB).then(() => true, () => false)
+    await file.close()
+    return fits ? e : new EngineError("FILE_TOO_BIG", TOO_BIG)
+  } catch {
+    return e
+  } finally {
+    await fsp.rm(probe, { force: true }).catch(() => {})
+  }
+}
+
 const PATIENT = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
 
 // A folder for files on their way, right where they will go. It is removed whatever happens, so nothing that exists only
 // once may be put into it.
-async function withStage(dir, fn) {
+async function makeStage(dir) {
   // Unlike the rest of Node, mkdtemp does not take long paths as they are.
   const made = await fsp.mkdtemp(path.toNamespacedPath(path.join(dir, ".dotori-"))).catch((e) => {
     throw ["EPERM", "EACCES", "EROFS"].includes(e.code) ? new EngineError("ACCESS", "이 위치에 파일을 만들 권한이 없습니다. 다른 폴더에서 다시 해 주세요.") : e
   })
-  const stage = path.join(dir, path.basename(made))
+  return path.join(dir, path.basename(made))
+}
+// Whether a stage can be used in this folder. In some of them nothing may be listed, renamed or removed.
+async function takesStage(dir) {
+  try {
+    const stage = await makeStage(dir)
+    await fsp.readdir(stage)
+    await fsp.rename(stage, `${stage}-`)
+    await fsp.rmdir(`${stage}-`)
+    return true
+  } catch {
+    return false
+  }
+}
+async function withStage(dir, fn) {
+  const stage = await makeStage(dir)
   try {
     return await fn(stage)
   } finally {
@@ -377,14 +426,19 @@ const joined = (name) => name.normalize("NFC")
 // The rule is about files that both sides have. It is not meant for what this job has put there itself (written), nor for
 // files whose name was only made up on the way (madeUp). Those get a free name, so none of them is lost or takes the place
 // of something else.
-async function transferInto(src, dst, { overwrite, move, signal, join = false, written = new Set(), madeUp = () => false }) {
+// whole: a folder that is not there yet may be moved in one go, without looking at what is in it.
+// spare: src is thrown away afterwards in any case, so what cannot be moved may be copied.
+async function transferInto(src, dst, rule) {
+  const { overwrite, move, signal, join = false, written = new Set(), madeUp = () => false, whole = false, spare = false } = rule
   if (signal?.aborted) throw new EngineError("CANCELLED", "작업을 취소했습니다.")
   const srcStat = await fsp.lstat(src)
-  const dstStat = await fsp.lstat(dst).catch(() => null)
+  // A link to a folder that the user has there counts as that folder. One that came out of the archive does not.
+  const dstStat = await (written.has(dst.toLowerCase()) ? fsp.lstat(dst) : fsp.stat(dst).catch(() => fsp.lstat(dst))).catch(() => null)
   if (srcStat.isDirectory()) {
     if (dstStat && !dstStat.isDirectory()) throw new EngineError("CONFLICT", `같은 이름의 파일이 있습니다: ${path.basename(dst)}`)
+    if (whole && !dstStat && (await fsp.rename(src, dst).then(() => true, () => false))) return
     await fsp.mkdir(dst, { recursive: true })
-    for (const name of await fsp.readdir(src)) await transferInto(path.join(src, name), path.join(dst, join ? joined(name) : name), { overwrite, move, signal, join, written, madeUp })
+    for (const name of await fsp.readdir(src)) await transferInto(path.join(src, name), path.join(dst, join ? joined(name) : name), { ...rule, written })
     // Skipped files stay in the source, so only an empty folder is removed.
     if (move) await fsp.rmdir(src).catch(() => {})
     return
@@ -400,13 +454,17 @@ async function transferInto(src, dst, { overwrite, move, signal, join = false, w
   written.add(dst.toLowerCase())
   if (move) {
     try {
-      return await fsp.rename(src, dst)
+      return await patiently(() => fsp.rename(src, dst))
     } catch (e) {
-      if (e.code !== "EXDEV") throw e
+      if (e.code !== "EXDEV" && !spare) throw e
     }
   }
-  await fsp.copyFile(src, dst)
-  if (move) await fsp.rm(src)
+  await fsp.copyFile(src, dst).catch(async (e) => {
+    throw await orTooBig(e, path.dirname(dst), srcStat.size)
+  })
+  if (move) await fsp.rm(src).catch((e) => {
+    if (!spare) throw e
+  })
 }
 
 const archiveStem = (file) =>
@@ -468,6 +526,9 @@ async function checkPassword({ entries, solid }, archive, password, ctx) {
   if (locked) await withListFile([locked.path], (list) => run(["t", archive, "-y", "-spd", EXACT, ...nameArgs(archive), list], { password, signal: ctx.signal }))
 }
 
+// With these the engine has not got through the whole archive, and the last file it wrote may be cut off.
+const UNFINISHED = new Set(["CANCELLED", "NO_SPACE", "FILE_TOO_BIG", "GONE", "WRONG_PASSWORD", "PASSWORD_REQUIRED"])
+
 // items are paths inside the archive; base is the folder being viewed, which is stripped from the result.
 // own always makes a folder named after the archive. Returns the folder the files ended up in.
 async function extract({ archive, items = [], base = "", dest, overwrite = "rename", smart = false, own = false, keepOrigin = true, password }, ctx = {}) {
@@ -476,7 +537,10 @@ async function extract({ archive, items = [], base = "", dest, overwrite = "rena
   const { entries } = info
   if (!info.alzip) await checkPassword(info, archive, password, ctx)
   if (!items.length && (own || (smart && needsFolder(entries)))) dest = await ownFolder(archive, dest, overwrite)
-  await fsp.mkdir(dest, { recursive: true })
+  // A new folder gets its name when everything is in it.
+  const fresh = !fs.existsSync(dest)
+  const near = fresh ? path.dirname(path.resolve(dest)) : dest
+  await fsp.mkdir(near, { recursive: true })
   const unpack = (target, flag, ...lists) =>
     run(["x", archive, `-o${target}`, "-y", flag, "-spd", EXACT, ...nameArgs(archive), ...(keepOrigin ? ["-snz"] : []), ...lists], { password, ...ctx })
   const origin = info.alzip && keepOrigin ? await originOf(archive) : null
@@ -486,35 +550,54 @@ async function extract({ archive, items = [], base = "", dest, overwrite = "rena
   // With "rename" the engine keeps them all by itself.
   const tar = info.type === "tar"
   const { again, rounds, madeUp } = info.alzip || (overwrite === "rename" && !tar) ? { again: new Set(), rounds: [] } : findDoubles(entries)
-  const direct = overwrite === "rename" ? !again.size : !again.size && !rounds.length
-  if (!base && !join && !info.alzip && direct) await unpackItems(dest, OVERWRITE_FLAGS[overwrite])
-  else
-    await withStage(dest, async (stage) => {
+  const plain = !base && !join && !info.alzip && !again.size && !rounds.length
+  // Files are unpacked next to where they go and moved there at the end, so that a full disk or a stop never leaves a file
+  // that is cut off, nor costs the file it was to replace.
+  if (plain && !(await takesStage(near))) {
+    await fsp.mkdir(dest, { recursive: true })
+    await unpackItems(dest, OVERWRITE_FLAGS[overwrite])
+  } else {
+    // Large files that are skipped in the end need not be unpacked first.
+    const there = plain && overwrite === "skip" && !fresh ? entries.filter((e) => !e.folder && e.size > 1e6 && fs.existsSync(path.join(dest, ...steps(e.path)))).map((e) => e.path) : []
+    const unpackMissing = (target, flag) => (there.length ? withListFile(there, (list) => unpackItems(target, flag, `-x${list}`)) : unpackItems(target, flag))
+    await withStage(near, async (stage) => {
+      // A damaged file does not keep the others from being unpacked. It is told when they are in their place.
+      let damage = null
+      const orGoOn = (job) =>
+        job.catch((e) => {
+          if (!(e.exit <= 2) || UNFINISHED.has(e.code)) throw e
+          damage ??= e
+        })
       const folders = [path.join(stage, "0")]
       await fsp.mkdir(folders[0])
       // A TAR is updated by adding the newer file at its end, so the last one of the same name counts. Elsewhere all of them
       // are kept, under names that the engine makes up.
       const flag = tar ? OVERWRITE_FLAGS.overwrite : OVERWRITE_FLAGS.rename
       if (info.alzip) await unpackAlzip(folders[0])
-      else if (!rounds.length) await unpackItems(folders[0], flag)
+      else if (!rounds.length) await orGoOn(unpackMissing(folders[0], flag))
       else {
-        await withListFile(rounds.flat(), (list) => unpackItems(folders[0], flag, `-x${list}`))
+        await orGoOn(withListFile(rounds.flat(), (list) => unpackItems(folders[0], flag, `-x${list}`)))
         const wanted = (p) => (!base || p.startsWith(`${base}\\`)) && (!items.length || items.some((i) => p === i || p.startsWith(`${i}\\`)))
         for (const names of rounds.map((r) => r.filter(wanted))) {
           if (!names.length) continue
           const folder = path.join(stage, String(folders.length))
           await fsp.mkdir(folder)
-          await withListFile(names, (list) => unpack(folder, flag, list))
+          await orGoOn(withListFile(names, (list) => unpack(folder, flag, list)))
           folders.push(folder)
         }
       }
       const written = new Set()
       for (const folder of folders) {
         const root = await followDown(folder, base)
-        const rule = { overwrite, move: true, signal: ctx.signal, join, written, madeUp: (file) => !tar && !info.alzip && madeUp?.(path.relative(folder, file)) }
-        for (const name of await fsp.readdir(root)) await transferInto(path.join(root, name), path.join(dest, join ? joined(name) : name), rule)
+        const whole = !join && folders.length === 1
+        const rule = { overwrite, move: true, signal: ctx.signal, join, written, whole, spare: true, madeUp: (file) => !tar && !info.alzip && madeUp?.(path.relative(folder, file)) }
+        await transferInto(root, dest, rule)
       }
+      if (damage) throw damage
+    }).catch(async (e) => {
+      throw await orTooBig(e, near, entries.reduce((most, { size }) => Math.max(most, size), 0))
     })
+  }
   return dest
 }
 
@@ -630,7 +713,9 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
   if (!create && fs.existsSync(archive)) {
     const { taken, exact } = await takenNames({ archive, files, password, cwd })
     if (taken.length && !replace) throw new EngineError("TAKEN", taken.length > 1 ? `"${taken[0]}" 외 ${taken.length - 1}개` : `"${taken[0]}"`)
-    await change(archive, () => pack(archive, format, files, ...(exact ? [EXACT] : [])))
+    await change(archive, () => pack(archive, format, files, ...(exact ? [EXACT] : []))).catch(async (e) => {
+      throw await orTooBig(e, dir)
+    })
     if (partly) throw partly
     return archive
   }
@@ -662,7 +747,7 @@ async function add({ archive, files, format, level = 5, password, encryptNames =
   } catch (e) {
     if (e.code === "LEFT") throw e
     for (const file of [...named, ...(await mine().catch(() => [])).map((n) => path.join(dir, n))]) await patiently(() => fsp.unlink(file)).catch(() => {})
-    throw e
+    throw await orTooBig(e, dir)
   }
   if (partly) throw partly
   return named.includes(archive) ? archive : named[0]
@@ -764,7 +849,7 @@ async function repair({ archive }, ctx = {}) {
   return withStage(dir, async (stage) => {
     const copy = path.join(stage, "repaired.zip")
     const { files, lost, complete } = await rebuildZip(archive, copy, ctx).catch((e) => {
-      throw ctx.signal?.aborted ? new EngineError("CANCELLED", "작업을 취소했습니다.") : e.code === "ENOSPC" ? new EngineError("NO_SPACE", "디스크 공간이 부족합니다.") : e
+      throw ctx.signal?.aborted ? new EngineError("CANCELLED", "작업을 취소했습니다.") : e
     })
     let saved = files.filter((f) => !f.folder).length
     if (!saved) throw new EngineError("DAMAGED", "살릴 수 있는 파일을 찾지 못했습니다.")
@@ -809,7 +894,9 @@ const localIso = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).to
 async function listDir(dir) {
   if (!dir) {
     const letters = [..."CDEFGHIJKLMNOPQRSTUVWXYZ"].map((l) => `${l}:\\`)
-    const found = await Promise.all(letters.map((d) => fsp.access(d).then(() => d, () => null)))
+    // A network drive that is out of reach takes half a minute to say so.
+    const soon = (job) => Promise.race([job, new Promise((done) => setTimeout(done, 1500, null).unref())])
+    const found = await Promise.all(letters.map((d) => soon(fsp.access(d).then(() => d, () => null))))
     return found.filter(Boolean).map((d) => ({ path: d, name: d.slice(0, 2), folder: true, size: null, modified: null, created: null, hidden: false }))
   }
   const names = await fsp.readdir(dir, { withFileTypes: true }).catch((e) => {
@@ -834,4 +921,5 @@ async function listDir(dir) {
   return rows.filter((r) => r && r.name.toLowerCase() !== "desktop.ini")
 }
 
-module.exports = { EngineError, joined, locateEngine, engineInfo, partsOf, isPart, firstPart, setCodepage, openArchive, readItem, extract, add, replaceItem, remove, test, matchPassword, repair, hash, rename, makeFolder, transferFiles, listDir, isInside }
+const jobs = Object.fromEntries(Object.entries({ openArchive, readItem, extract, add, replaceItem, remove, test, repair, hash, rename, transferFiles }).map(([name, job]) => [name, clear(job)]))
+module.exports = { EngineError, plainly, joined, locateEngine, engineInfo, partsOf, isPart, firstPart, setCodepage, ...jobs, matchPassword, makeFolder, listDir, isInside }

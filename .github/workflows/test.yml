@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         place: [PC, FAT, EXFAT, NET]
-    name: all tests on ${{ matrix.place }}
+        tests: [engine repair passwords, safety, ui]
+    name: ${{ matrix.tests }} on ${{ matrix.place }}
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -24,9 +25,11 @@ jobs:
       - name: Files go to the place that is tested
         if: matrix.place != 'PC'
         run: '"DOTORI_TEST_DIR=$((Get-Item "env:DOTORI_${{ matrix.place }}").Value)" | Out-File $env:GITHUB_ENV -Append'
-      - run: node --test tests/engine.test.cjs tests/repair.test.cjs tests/passwords.test.cjs
+      - timeout-minutes: 6
+        run: node --test --test-timeout=60000 $("${{ matrix.tests }}".Split(" ") | ForEach-Object { "tests/$_.test.cjs" }) | Tee-Object "$env:RUNNER_TEMP\log.txt"
       - if: always()
-        run: node --test --test-concurrency=1 tests/safety.test.cjs tests/ui.test.cjs
+        uses: actions/upload-artifact@v7
+        with: { name: "log ${{ matrix.place }} ${{ matrix.tests }}", path: "${{ runner.temp }}\\log.txt" }
   drives:
     name: full disk, 4 GB files, network folder
     runs-on: windows-latest
@@ -38,9 +41,9 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: ./.github/drives.ps1
-      - run: node --test tests/drives.test.cjs
+      - run: node --test --test-timeout=240000 tests/drives.test.cjs
       - if: always()
-        run: node --test tests/network.test.cjs
+        run: node --test --test-timeout=60000 tests/network.test.cjs
   mouse:
     name: dragging with the mouse
     runs-on: windows-latest
@@ -51,8 +54,27 @@ jobs:
         with: { node-version: 24, cache: npm }
       - run: npm ci
       - run: npm run build
-      - run: node --test tests/mouse.test.cjs
+      - run: node --test --test-timeout=90000 tests/mouse.test.cjs
         env: { DOTORI_MOUSE: 1, SHOTS: "${{ runner.temp }}\\shots" }
       - if: always()
         uses: actions/upload-artifact@v7
         with: { name: mouse, path: "${{ runner.temp }}\\shots", if-no-files-found: ignore }
+  setup:
+    name: setup file
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - name: The 7-Zip that goes into the app, from its own release page
+        run: |
+          Invoke-WebRequest https://github.com/ip7z/7zip/releases/download/26.07/7z2607-x64.exe -OutFile $env:RUNNER_TEMP\7z.exe
+          $hash = (Get-FileHash $env:RUNNER_TEMP\7z.exe -Algorithm SHA256).Hash
+          if ($hash -ne '8E060D5A418D7F546BFE731676C8ECCF7955F529F17B15A33BF4059200C37E49') { throw "Not the 7-Zip that was expected: $hash" }
+          Start-Process $env:RUNNER_TEMP\7z.exe -ArgumentList '/S' -Wait
+      - run: npm run setup
+      - run: Get-ChildItem release\Dotori-Setup-*.exe | Get-FileHash | Format-List
+      - uses: actions/upload-artifact@v7
+        with: { name: setup, path: "release/Dotori-Setup-*.exe", compression-level: 0 }

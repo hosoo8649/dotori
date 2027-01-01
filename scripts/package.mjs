@@ -22,6 +22,7 @@ const [built] = await packager({
   icon: path.join(root, "public", "app.ico"),
   asar: true,
   overwrite: true,
+  appCopyright: `Copyright © 2026 ${pkg.author}`,
   win32metadata: { FileDescription: productName, ProductName: productName, InternalName: "Dotori", OriginalFilename: "Dotori.exe" },
 })
 // The packager stores Korean folder names in split-up letters, which other tools then cannot find.

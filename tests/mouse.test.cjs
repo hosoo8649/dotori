@@ -12,7 +12,7 @@ const engine = require("../electron/engine.cjs")
 
 const skip = !process.env.DOTORI_MOUSE
 const SHOTS = process.env.SHOTS
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "dotori-mouse-"))
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "dotori-mouse-")))
 const at = (...p) => path.join(root, ...p)
 const powershell = (code) => execFileSync("powershell", ["-NoProfile", "-Command", code], { encoding: "utf8" })
 const MOUSE = `Add-Type -Namespace W -Name M -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, System.IntPtr e); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'

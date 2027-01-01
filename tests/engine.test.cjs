@@ -433,6 +433,55 @@ test("a cancelled job leaves nothing behind and the archive as it was", async ()
   assert.deepEqual(fs.readFileSync(at("취소", "작은.zip")), before)
 })
 
+test("unpacking that is stopped leaves no file behind and the old files as they were", async () => {
+  const dir = at("풀다 멈춤")
+  const archive = at("풀다 멈춤.zip")
+  put(path.join(dir, "큰.bin"), require("node:crypto").randomBytes(60e6))
+  await engine.add({ archive, files: [path.join(dir, "큰.bin")], format: "zip", level: 0 })
+  fs.writeFileSync(path.join(dir, "큰.bin"), "mine")
+  for (const overwrite of ["rename", "overwrite"]) {
+    const ctl = new AbortController()
+    const watch = setInterval(() => tree(dir).some((n) => n.startsWith(".dotori-") && n.endsWith(".bin")) && ctl.abort(), 2)
+    await assert.rejects(engine.extract({ archive, dest: dir, overwrite }, { signal: ctl.signal }), code("CANCELLED"))
+    clearInterval(watch)
+    assert.deepEqual(tree(dir), ["큰.bin"])
+    assert.equal(fs.readFileSync(path.join(dir, "큰.bin"), "utf8"), "mine")
+  }
+  await engine.extract({ archive, dest: dir, overwrite: "skip" })
+  assert.equal(fs.readFileSync(path.join(dir, "큰.bin"), "utf8"), "mine")
+  await engine.extract({ archive, dest: dir, overwrite: "overwrite" })
+  assert.equal(fs.statSync(path.join(dir, "큰.bin")).size, 60e6)
+})
+
+test("a damaged file does not cost the others", async () => {
+  const dir = at("일부 손상")
+  put(path.join(dir, "나.txt"), "BROKEN-CONTENT")
+  const archive = at("일부 손상.zip")
+  await engine.add({ archive, files: [at("src", "root.txt"), path.join(dir, "나.txt"), at("src", "새 폴더")], format: "zip", level: 0 })
+  const data = fs.readFileSync(archive)
+  data.write("broken", data.indexOf("BROKEN-CONTENT"))
+  fs.writeFileSync(archive, data)
+  for (const [n, job] of [["모두", {}], ["고른 것", { items: ["root.txt", "나.txt", "새 폴더"] }], ["새 폴더로", { own: true }], ["덮어쓰기", { overwrite: "overwrite" }]]) {
+    await assert.rejects(engine.extract({ archive, dest: path.join(dir, n), ...job }), code("DAMAGED"))
+    const out = job.own ? path.join(dir, n, "일부 손상") : path.join(dir, n)
+    assert.equal(fs.readFileSync(path.join(out, "root.txt"), "utf8"), "root")
+    assert.equal(fs.readFileSync(path.join(out, "새 폴더", "안녕.txt"), "utf8"), "안녕하세요")
+    assert.ok(!fs.readdirSync(path.dirname(out)).some((n) => n.startsWith(".dotori-")))
+  }
+})
+
+test("a folder that is a link to another folder takes files like any other", async () => {
+  const archive = await make("link.zip")
+  fs.mkdirSync(at("진짜", "새 폴더"), { recursive: true })
+  fs.mkdirSync(at("연결된 곳"))
+  fs.symlinkSync(at("진짜"), at("바로 가기"), "junction")
+  fs.symlinkSync(at("연결된 곳"), at("진짜", "새 폴더", "하위"), "junction")
+  for (const overwrite of ["rename", "overwrite", "skip"]) await engine.extract({ archive, dest: at("바로 가기"), overwrite })
+  assert.ok(fs.lstatSync(at("바로 가기")).isSymbolicLink() && fs.lstatSync(at("진짜", "새 폴더", "하위")).isSymbolicLink())
+  assert.equal(read("진짜", "root.txt"), "root")
+  assert.equal(read("연결된 곳", "[a] b.txt"), "deep")
+})
+
 test("only parts that belong together go together", async () => {
   const bin = put(at("parts", "in.bin"), require("node:crypto").randomBytes(250 * 1024))
   await engine.add({ archive: at("parts", "a.7z"), files: [bin], format: "7z", volume: "100k", create: true })
@@ -507,6 +556,7 @@ test("folders with long paths work like any other", async () => {
 
 test("where not everything is allowed, an archive is never lost", async () => {
   const extra = put(at("extra.txt"), "extra")
+  const whole = await make("src.zip")
   // Everyone is refused one right on the folder itself: making files (WD), or making folders (AD).
   const refuse = async (right, job) => {
     const dir = at(`막힘-${right}`)
@@ -523,6 +573,8 @@ test("where not everything is allowed, an archive is never lost", async () => {
   }
   await refuse("WD", async (archive, dir) => {
     const before = fs.readFileSync(archive)
+    await assert.rejects(engine.extract({ archive: at("src.zip"), dest: dir }))
+    assert.deepEqual(tree(dir), ["a.zip"])
     for (const job of [
       () => engine.remove({ archive, items: ["root.txt"] }),
       () => engine.rename({ archive, item: "root.txt", name: "다른 이름.txt" }),
@@ -541,13 +593,16 @@ test("where not everything is allowed, an archive is never lost", async () => {
     assert.equal(await engine.add(job), job.archive)
     await assert.rejects(engine.add(job), code("EXISTS"))
     assert.equal(await engine.add({ ...job, unique: true }), path.join(dir, "new_1.zip"))
+    await engine.extract({ archive: whole, items: ["root.txt"], dest: dir })
   })
-  assert.deepEqual(tree(at("막힘-RD")), ["a.zip", "new.zip", "new_1.zip"])
+  assert.deepEqual(tree(at("막힘-RD")), ["a.zip", "new.zip", "new_1.zip", "root.txt"])
   await engine.test({ archive: at("막힘-RD", "new.zip") })
   await refuse("DE", async (archive, dir) => {
     const left = await engine.add({ archive: path.join(dir, "new.zip"), files: [extra], format: "zip", create: true }).then(() => null, (e) => e)
     assert.equal(left?.code, "LEFT")
     await engine.test({ archive: path.join(dir, left.message.match(/"(.+)"/)[1]) })
+    await engine.extract({ archive: whole, dest: dir })
+    assert.equal(fs.readFileSync(path.join(dir, "새 폴더", "안녕.txt"), "utf8"), "안녕하세요")
   })
   await refuse("AD", async (archive, dir) => {
     await engine.remove({ archive, items: ["root.txt"] })
@@ -555,6 +610,8 @@ test("where not everything is allowed, an archive is never lost", async () => {
     await engine.add({ archive: path.join(dir, "new.zip"), files: [extra], format: "zip", create: true })
     assert.deepEqual(tree(dir), ["a.zip", "new.zip"])
     assert.ok((await paths(archive)).includes("extra.txt"))
+    await engine.extract({ archive: whole, items: ["root.txt"], dest: dir })
+    assert.equal(fs.readFileSync(path.join(dir, "root.txt"), "utf8"), "root")
   })
 })
 
